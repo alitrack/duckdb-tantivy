@@ -68,9 +68,110 @@ pub const MAX_DOCS: usize = 1_000_000;
 /// guarding against pathological input. 16 MiB dwarfs any realistic document.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Heap budget handed to the tantivy index writer (bytes). The minimum tantivy
-/// accepts comfortably; our corpora are small and committed in one shot.
-const WRITER_HEAP_BYTES: usize = 15_000_000;
+/// Heap budget for the throwaway in-memory index built per query (`bm25_search`)
+/// and per snippet. One thread, small arena: a query must not pay for a pool.
+const EPHEMERAL_WRITER_HEAP: usize = 15_000_000;
+
+/// tantivy refuses to hand an indexing thread less than this. In tantivy-0.24.2
+/// `MEMORY_BUDGET_NUM_BYTES_MIN = MARGIN_IN_BYTES (1 MB) * 15`, and
+/// `Index::writer(heap)` derives its thread count from that per-thread share:
+/// `heap / threads < 15 MB` collapses the pool to `heap / 15 MB` threads. A
+/// 15 MB budget therefore runs exactly one indexing thread — which is why the
+/// bulk paths below used to be single-threaded no matter how many cores existed.
+pub const WRITER_HEAP_PER_THREAD: usize = 15_000_000;
+
+/// tantivy's own cap (`MAX_NUM_THREAD` in index_writer.rs). Mirroring it keeps
+/// the pool we ask for honest: asking for more would just be trimmed there.
+pub const WRITER_MAX_THREADS: usize = 8;
+
+/// Sizing for the bulk (persistent) index writers: `threads` indexing workers,
+/// each with at least `WRITER_HEAP_PER_THREAD` to spend before a segment closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterBudget {
+    pub threads: usize,
+    pub heap_bytes: usize,
+}
+
+impl WriterBudget {
+    /// Default policy: one thread per available core, capped at tantivy's own 8,
+    /// with the heap following the thread count. A 1-core box keeps the old
+    /// 15 MB, 2 cores ask for 30 MB, 8 cores for 120 MB — low-spec machines stay
+    /// small automatically instead of being handed a fixed large budget.
+    pub fn auto() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self::with_threads(cores.min(WRITER_MAX_THREADS))
+    }
+
+    pub fn with_threads(threads: usize) -> Self {
+        let threads = threads.clamp(1, WRITER_MAX_THREADS);
+        Self {
+            threads,
+            heap_bytes: threads * WRITER_HEAP_PER_THREAD,
+        }
+    }
+
+    /// Explicit heap: derive the thread count the budget can actually pay for,
+    /// instead of letting tantivy silently under-thread us.
+    pub fn with_heap_bytes(heap_bytes: usize) -> Self {
+        let heap_bytes = heap_bytes.max(WRITER_HEAP_PER_THREAD);
+        let threads = (heap_bytes / WRITER_HEAP_PER_THREAD).clamp(1, WRITER_MAX_THREADS);
+        Self {
+            threads,
+            heap_bytes,
+        }
+    }
+
+    /// Resolve the SQL knobs. `None` (or <= 0) means "auto". Impossible
+    /// combinations are reported, never silently clamped: asking for 8 threads
+    /// on a 30 MB budget tells you the budget cannot pay for it.
+    pub fn resolve(
+        heap_mb: Option<i64>,
+        threads: Option<i64>,
+    ) -> std::result::Result<Self, String> {
+        let heap_mb = match heap_mb {
+            Some(v) if v > 0 => Some(v as usize),
+            _ => None,
+        };
+        let threads = match threads {
+            Some(v) if v > 0 => Some(v as usize),
+            _ => None,
+        };
+        if threads.is_some_and(|t| t > WRITER_MAX_THREADS) {
+            return Err(format!(
+                "writer_threads must be between 1 and {WRITER_MAX_THREADS} (tantivy caps the pool there)"
+            ));
+        }
+        if let Some(mb) = heap_mb {
+            if mb * 1_000_000 < WRITER_HEAP_PER_THREAD {
+                return Err(format!(
+                    "writer_heap_mb must be at least {} (tantivy needs 15 MB per indexing thread)",
+                    WRITER_HEAP_PER_THREAD / 1_000_000
+                ));
+            }
+        }
+        match (heap_mb, threads) {
+            (None, None) => Ok(Self::auto()),
+            (Some(mb), None) => Ok(Self::with_heap_bytes(mb * 1_000_000)),
+            (None, Some(t)) => Ok(Self::with_threads(t)),
+            (Some(mb), Some(t)) => {
+                let byte_budget = mb * 1_000_000;
+                let payable = byte_budget / WRITER_HEAP_PER_THREAD;
+                if payable < t {
+                    return Err(format!(
+                        "writer_heap_mb={mb} can only pay for {payable} indexing thread(s) at 15 MB each; raise writer_heap_mb to at least {} or lower writer_threads",
+                        t * (WRITER_HEAP_PER_THREAD / 1_000_000)
+                    ));
+                }
+                Ok(Self {
+                    threads: t,
+                    heap_bytes: byte_budget,
+                })
+            }
+        }
+    }
+}
 
 /// The name under which our per-language analyzer is registered on each index.
 const ANALYZER: &str = "vgi_stem";
@@ -514,7 +615,7 @@ pub fn bm25_search(docs: &[Document], query: &str, lang: &str, limit: usize) -> 
     index.tokenizers().register(ANALYZER, analyzer_for(&l));
 
     let mut writer = index
-        .writer(WRITER_HEAP_BYTES)
+        .writer(EPHEMERAL_WRITER_HEAP)
         .map_err(|e| SearchError::Internal(e.to_string()))?;
     for d in docs {
         // NFC before indexing: a precomposed and a decomposed spelling of the
@@ -1061,7 +1162,7 @@ pub fn create_persistent(
     lang: &str,
     docs: &[Document],
 ) -> Result<PersistentIndex> {
-    create_persistent_multifield(name, dir, lang, docs, &[])
+    create_persistent_multifield(name, dir, lang, docs, &[], WriterBudget::auto())
 }
 
 /// V3 multi-field create: `extra_fields` names additional text fields; each
@@ -1075,6 +1176,7 @@ pub fn create_persistent_multifield(
     lang: &str,
     docs: &[Document],
     extra_fields: &[String],
+    budget: WriterBudget,
 ) -> Result<PersistentIndex> {
     // Validate extra-field names once, up front.
     let mut seen = std::collections::HashSet::new();
@@ -1165,7 +1267,7 @@ pub fn create_persistent_multifield(
         };
         index.tokenizers().register(ANALYZER, analyzer_for(&l));
         let mut writer =
-            tantivy::SingleSegmentIndexWriter::new(index, WRITER_HEAP_BYTES)
+            tantivy::SingleSegmentIndexWriter::new(index, EPHEMERAL_WRITER_HEAP)
                 .map_err(|e| SearchError::Internal(format!("[wasm-step writer-new] {e}")))?;
         for d in docs {
             let text = nfc(&d.text);
@@ -1236,8 +1338,10 @@ pub fn create_persistent_multifield(
     {
     index.tokenizers().register(ANALYZER, analyzer_for(&l));
 
+    // Bulk path: pool size comes from the caller's WriterBudget. A budget
+    // below 15 MB per thread would silently collapse the pool inside tantivy.
     let mut writer = index
-        .writer(WRITER_HEAP_BYTES)
+        .writer_with_num_threads(budget.threads, budget.heap_bytes)
         .map_err(|e| SearchError::Internal(e.to_string()))?;
     for d in docs {
         // NFC before indexing (same contract as bm25_search).
@@ -1526,6 +1630,7 @@ pub fn update_persistent_multifield(
     idx: &PersistentIndex,
     add: &[(i64, String, Vec<(String, String)>)],
     delete_ids: &[i64],
+    budget: WriterBudget,
 ) -> Result<PersistentIndex> {
     if add.is_empty() && delete_ids.is_empty() {
         // Pure no-op: nothing was written, the committed snapshot is still
@@ -1554,8 +1659,9 @@ pub fn update_persistent_multifield(
         SearchError::Internal(format!("index schema missing 'body' field: {e}"))
     })?;
 
+    // Bulk path: same rule as create — the heap must cover 15 MB per thread.
     let mut writer = index
-        .writer(WRITER_HEAP_BYTES)
+        .writer_with_num_threads(budget.threads, budget.heap_bytes)
         .map_err(|e| SearchError::Internal(e.to_string()))?;
 
     // 1) Deletes: one term-deletion per id (tantivy's standard upsert-remove
@@ -2128,6 +2234,149 @@ mod tests {
     }
 
     #[test]
+    fn writer_budget_auto_scales_heap_with_threads() {
+        // The bug this guards: a heap that cannot pay 15 MB per thread makes
+        // tantivy run fewer threads than the caller asked for.
+        let b = WriterBudget::auto();
+        assert!((1..=WRITER_MAX_THREADS).contains(&b.threads));
+        assert_eq!(b.heap_bytes, b.threads * WRITER_HEAP_PER_THREAD);
+    }
+
+    #[test]
+    fn writer_budget_threads_and_heap_agree() {
+        for t in 1..=WRITER_MAX_THREADS {
+            let by_threads = WriterBudget::resolve(None, Some(t as i64)).unwrap();
+            assert_eq!(by_threads.threads, t);
+            let mb = (by_threads.heap_bytes / 1_000_000) as i64;
+            let by_heap = WriterBudget::resolve(Some(mb), None).unwrap();
+            assert_eq!(by_heap.threads, t, "heap_mb={mb} should pay for {t} threads");
+        }
+    }
+
+    #[test]
+    fn writer_budget_rejects_impossible_requests() {
+        // 8 threads need 120 MB; a 30 MB budget cannot pay for them.
+        let err = WriterBudget::resolve(Some(30), Some(8)).unwrap_err();
+        assert!(err.contains("can only pay for 2"), "got: {err}");
+        // Hard caps are reported, never silently clamped.
+        assert!(WriterBudget::resolve(None, Some(32))
+            .unwrap_err()
+            .contains("between 1 and 8"));
+        assert!(WriterBudget::resolve(Some(4), None)
+            .unwrap_err()
+            .contains("at least 15"));
+        // 0 / negative mean "auto".
+        assert_eq!(
+            WriterBudget::resolve(Some(0), Some(0)).unwrap(),
+            WriterBudget::auto()
+        );
+        // One thread with an explicit budget keeps today's footprint.
+        let single = WriterBudget::resolve(Some(15), Some(1)).unwrap();
+        assert_eq!((single.threads, single.heap_bytes), (1, 15_000_000));
+    }
+
+    #[test]
+    fn bulk_write_thread_count_does_not_change_results() {
+        let docs = corpus();
+        let dir1 = tmp_dir("budget_single");
+        let dir2 = tmp_dir("budget_multi");
+        let one = create_persistent_multifield(
+            "idx_single",
+            &dir1,
+            "english",
+            &docs,
+            &[],
+            WriterBudget::with_threads(1),
+        )
+        .unwrap();
+        let many = create_persistent_multifield(
+            "idx_multi",
+            &dir2,
+            "english",
+            &docs,
+            &[],
+            WriterBudget::with_threads(WRITER_MAX_THREADS),
+        )
+        .unwrap();
+        assert_eq!(one.num_docs, many.num_docs);
+        let a = persistent_search(&one, "cat", 10).unwrap();
+        let b = persistent_search(&many, "cat", 10).unwrap();
+        assert_eq!(
+            a.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
+            b.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
+            "thread count must not change search results"
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// A/B for the writer budget on the real bulk path (NFC + registered
+    /// analyzer + MmapDirectory), not a synthetic warp. Run with:
+    /// `WRITER_AB_N=100000 cargo test --lib --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing bench: run manually, asserts parity on every rep"]
+    fn writer_budget_ab_bench() {
+        let n: usize = std::env::var("WRITER_AB_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        let filler = "duckdb 扩展 向量索引 并行化 确定性 浮点求和 索引构建 全文检索 \
+                      tantivy rayon 线程池 内存带宽 回归测试 快照对比 客户环境 ";
+        let docs: Vec<Document> = (0..n)
+            .map(|i| {
+                let mut text = String::with_capacity(360);
+                for k in 0..12 {
+                    text.push_str(filler);
+                    text.push_str(&(i % 977).to_string());
+                    text.push(' ');
+                    if k % 4 == 3 {
+                        text.push_str("cat ");
+                    }
+                }
+                Document {
+                    id: i as i64,
+                    text,
+                    extras: Vec::new(),
+                }
+            })
+            .collect();
+        let chars = docs.iter().map(|d| d.text.chars().count()).sum::<usize>() / n;
+        println!("n={n} avg_chars={chars}");
+
+        let mut results = Vec::new();
+        for (label, budget) in [
+            ("A threads=1 (old behaviour)", WriterBudget::with_threads(1)),
+            ("B auto", WriterBudget::auto()),
+            ("C auto (rerun)", WriterBudget::auto()),
+        ] {
+            let dir = tmp_dir(&format!("ab_{}", label.split(' ').next().unwrap()));
+            let t0 = std::time::Instant::now();
+            let idx = create_persistent_multifield("ix", &dir, "english", &docs, &[], budget)
+                .expect("build index");
+            let secs = t0.elapsed().as_secs_f64();
+            let hits: Vec<i64> = persistent_search(&idx, "rayon", 10)
+                .expect("search")
+                .iter()
+                .map(|h| h.doc_id)
+                .collect();
+            println!(
+                "{label:<30} threads={} heap={}MB  {:.3}s  ({:.0} docs/s)  top10={:?}",
+                budget.threads,
+                budget.heap_bytes / 1_000_000,
+                secs,
+                n as f64 / secs,
+                &hits[..3]
+            );
+            assert_eq!(idx.num_docs, n);
+            results.push((budget.threads, secs, hits));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // Parity: thread count must not change what comes back.
+        assert_eq!(results[0].2, results[1].2, "1-thread and auto must agree");
+        assert_eq!(results[1].2, results[2].2, "auto must be deterministic");
+    }
+
+    #[test]
     fn open_persistent_recovers_language_and_searches() {
         let docs = corpus();
         let dir = tmp_dir("reopen");
@@ -2149,7 +2398,7 @@ mod tests {
         #[cfg_attr(target_arch = "wasm32", allow(unused))]
         let index =
             Index::open_or_create(MmapDirectory::open(&dir).unwrap(), sb.build()).unwrap();
-        let mut writer = index.writer(WRITER_HEAP_BYTES).unwrap();
+        let mut writer = index.writer(EPHEMERAL_WRITER_HEAP).unwrap();
         writer.add_document(doc!(f => "hello")).unwrap();
         writer.commit().unwrap();
         drop(writer);

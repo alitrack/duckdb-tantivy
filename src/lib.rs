@@ -594,6 +594,8 @@ struct CreateBind {
     language: String,
     path: String,
     extra_fields: Vec<String>,
+    /// Indexing pool sizing for the bulk write (see `search::WriterBudget`).
+    budget: search::WriterBudget,
 }
 
 struct CreateState {
@@ -717,6 +719,19 @@ quack_rs::table_bind_callback!(create_bind, |info| {
             }
         }
 
+        // Writer sizing knobs (both optional; 0/NULL = auto). Auto is one thread
+        // per core (cap 8) at 15 MB each, so a low-spec box keeps a small heap.
+        let budget = match search::WriterBudget::resolve(
+            bind_info.get_named_parameter_value("writer_heap_mb").as_i64(),
+            bind_info.get_named_parameter_value("writer_threads").as_i64(),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                bind_info.set_error(&format!("tantivy_create_index: {e}"));
+                return ;
+            }
+        };
+
         bind_info
             .add_result_column("name", TypeId::Varchar)
             .add_result_column("path", TypeId::Varchar)
@@ -733,6 +748,7 @@ quack_rs::table_bind_callback!(create_bind, |info| {
                 language,
                 path,
                 extra_fields,
+                budget,
             },
         );
     }
@@ -1010,6 +1026,7 @@ quack_rs::table_init_callback!(create_init, |info| {
             &bind.language,
             &docs,
             &bind.extra_fields,
+            bind.budget,
         ) {
             Ok(i) => i,
             Err(e) => {
@@ -1096,6 +1113,8 @@ struct MutateBind {
     text_column: String,
     extra_fields: Vec<String>,
     kind: MutateKind,
+    /// Indexing pool sizing for the delta write (see `search::WriterBudget`).
+    budget: search::WriterBudget,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1202,6 +1221,19 @@ fn mutate_bind_common(info: duckdb_bind_info, kind: MutateKind) -> Option<Mutate
             .add_result_column("docs", TypeId::BigInt)
             .add_result_column("language", TypeId::Varchar)
             .set_cardinality(1, true);
+        // Writer sizing knobs (both optional; 0/NULL = auto). Auto is one thread
+        // per core (cap 8) at 15 MB each, so a low-spec box keeps a small heap.
+        let budget = match search::WriterBudget::resolve(
+            bind_info.get_named_parameter_value("writer_heap_mb").as_i64(),
+            bind_info.get_named_parameter_value("writer_threads").as_i64(),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                bind_info.set_error(&format!("tantivy_upsert_index: {e}"));
+                return None;
+            }
+        };
+
         Some(MutateBind {
             name,
             table: table.trim().to_string(),
@@ -1209,6 +1241,7 @@ fn mutate_bind_common(info: duckdb_bind_info, kind: MutateKind) -> Option<Mutate
             text_column,
             extra_fields,
             kind,
+            budget,
         })
     }
 }
@@ -1400,7 +1433,7 @@ fn mutate_init(info: duckdb_init_info) {
                     return;
                 }
             };
-            match search::update_persistent_multifield(&idx_arc, &add, &delete_ids) {
+            match search::update_persistent_multifield(&idx_arc, &add, &delete_ids, bind.budget) {
                 Ok(i) => i,
                 Err(e) => {
                     mutate_init_error(&mut init_info, info, &format!("{fcn}: {e}"));
@@ -3125,7 +3158,10 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     )?;
 
     // tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'],
-    //                      [language := 'english'], [path := ''])
+    //                      [language := 'english'], [path := ''],
+    //                      [writer_heap_mb := 0], [writer_threads := 0])
+    // writer_heap_mb / writer_threads size the tantivy indexing pool: 0 = auto
+    // (one thread per core, capped at 8, 15 MB each).
     //   → name VARCHAR, path VARCHAR, docs BIGINT, language VARCHAR
     // Builds the persistent on-disk index and registers it (see the section
     // note above the callbacks).
@@ -3138,6 +3174,8 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
             .named_param("language", TypeId::Varchar)
             .named_param("path", TypeId::Varchar)
             .named_param("extra_fields", TypeId::Varchar)
+            .named_param("writer_heap_mb", TypeId::BigInt)
+            .named_param("writer_threads", TypeId::BigInt)
             .bind(create_bind)
             .init(create_init)
             .scan(create_scan),
@@ -3161,6 +3199,8 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
                 .named_param("id_column", TypeId::Varchar)
                 .named_param("text_column", TypeId::Varchar)
                 .named_param("extra_fields", TypeId::Varchar)
+                .named_param("writer_heap_mb", TypeId::BigInt)
+                .named_param("writer_threads", TypeId::BigInt)
                 .bind(upsert_bind)
                 .init(upsert_init)
                 .scan(upsert_scan),
@@ -3170,6 +3210,8 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
                 .param(TypeId::Varchar)
                 .param(TypeId::Varchar)
                 .named_param("id_column", TypeId::Varchar)
+                .named_param("writer_heap_mb", TypeId::BigInt)
+                .named_param("writer_threads", TypeId::BigInt)
                 .bind(remove_bind)
                 .init(remove_init)
                 .scan(remove_scan),

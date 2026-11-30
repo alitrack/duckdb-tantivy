@@ -18,7 +18,7 @@ DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 | Function | Description |
 |---|---|
 | `bm25_search(table, query, [id_column := ''], [text_column := 'body'], [language := 'english'], [top_k := 100])` | BM25 search over a table → `doc_id BIGINT, score DOUBLE` |
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [extra_fields := ''])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the process → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0) |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the process → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0). `writer_*` size the indexing pool (0 = auto: one thread per core, capped at 8, 15 MB each) |
 | `SET tantivy_default_language = 'chinese'` / `SET tantivy_default_top_k = 50` | Session-scope SQL knobs: defaults for the `language` / `top_k` parameters when omitted (explicit args win; `RESET` restores) |
 | `tantivy_search_index(name, query, [top_k := 10])` | BM25 search against a registered persistent index → `doc_id BIGINT, score DOUBLE`. Same query semantics and tie-break as `bm25_search` → identical results (v0.3.0) |
 | `tantivy_rrf_hybrid(fts_name, fts_query, vec_dir, vec_query_json, [rrf_k := 60], [top_k := 10], [vec_fetch := 50])` | **Hybrid search**: Reciprocal Rank Fusion of BM25 with a turbovec IVF index (`vec_dir` = `turboquant_build_ivf` output dir; loads its `index.tv` via the same crates.io turbovec crate duckdb_turbovec uses — no format glue). Both sides index the SAME ids. → `doc_id, rrf_score, fts_rank, vec_rank, fts_score, vec_score` (full explainability). Dual-hit docs outrank one-sided champions. **Benchmark** (90,050 docs, 64-dim, 10 topics x 5 planted): recall@10 — FTS-only 0.50, vec-only 1.00, **hybrid 1.00**; on paraphrase queries where FTS scores zero (0/10 topics), the vector side rescues 10/10 — the hybrid value proposition, ~7 ms/query amortized. |
@@ -147,15 +147,25 @@ results **bit-identical** to `bm25_search` over the same rows.
 
 | Function | Returns |
 |---|---|
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [extra_fields := ''])` | `name, path, docs, language` |
-| `tantivy_upsert_index(name, delta_table, [id_column := ''], [text_column := 'body'], [extra_fields := ''])` | `name, path, docs, language` |
-| `tantivy_remove_index(name, ids_table, [id_column := ''])` | `name, path, docs, language` |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
+| `tantivy_upsert_index(name, delta_table, [id_column := ''], [text_column := 'body'], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
+| `tantivy_remove_index(name, ids_table, [id_column := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_search_index(name, query, [top_k := 10], [boosts := ''])` with `boosts := 'title:2.0'` | per-query field boosts (V3) |
 | `tantivy_search_index(name, query, [top_k := 10])` | `doc_id BIGINT, score DOUBLE` |
 | `tantivy_stats(name, query)` | `num_docs, segments, query_terms, estimated_postings_bytes, total_index_bytes, estimated_max_candidates, confidence, notes` |
 | `tantivy_save_index(name, [path := ''])` | `name, path, docs` |
 | `tantivy_load_index(name, path := '...')` | `name, path, docs, language` |
 | `tantivy_list()` | `name, path, docs, language` |
+
+- **Index build parallelism**: the bulk writers (`tantivy_create_index`,
+  `tantivy_upsert_index`, `tantivy_remove_index`) size tantivy's indexing pool from
+  `writer_threads` / `writer_heap_mb`. Both default to 0 = auto: one thread per
+  available core, capped at tantivy's own limit of 8, with 15 MB of heap per thread
+  (so a 2-core box asks for 30 MB, an 8-core box for 120 MB — low-spec machines stay
+  small). Before this, the fixed 15 MB budget sat exactly on tantivy's
+  `MEMORY_BUDGET_NUM_BYTES_MIN`, which silently collapsed the pool to a single
+  thread. Impossible combinations are reported as errors, never silently clamped:
+  `writer_threads := 8` needs `writer_heap_mb >= 120`.
 
 - `tantivy_create_index` builds (or **rebuilds** — the index directory is
   wiped first, `CREATE OR REPLACE` semantics, never a silent append) the
