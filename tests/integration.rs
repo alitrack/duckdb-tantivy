@@ -725,6 +725,33 @@ fn ngram_save_load_keeps_meta_and_recall() {
 }
 
 #[test]
+fn ngram_phrase_arm_ranks_adjacent_doc_first() {
+    let d = db();
+    d.execute_batch(
+        "CREATE OR REPLACE TABLE zh_phrase_docs(doc_id BIGINT, body VARCHAR);
+         INSERT INTO zh_phrase_docs VALUES
+           (0, '机器学习模型需要持续调参与监控'),
+           (1, '机器 很难 学习 完整 模型 体系');",
+    )
+    .unwrap();
+    let dir = persist_dir("zhph");
+    d.execute_batch(&format!(
+        "SELECT * FROM tantivy_create_index('ph_ci','zh_phrase_docs', id_column:='doc_id', text_column:='body', language:='chinese', path:='{dir}', ngram_min:=2, ngram_max:=3)"
+    ))
+    .unwrap();
+    // Both docs are recalled (the word arm OR-matches both), but the doc
+    // whose pieces occur ADJACENTLY — the gold "continuous text" semantic —
+    // must outrank the one where filler words separate them.
+    let order: String = d
+        .query_one(
+            "SELECT string_agg(doc_id::VARCHAR, ',' ORDER BY score DESC, doc_id) FROM tantivy_search_index('ph_ci','机器学习 模型', top_k:=10)",
+        )
+        .unwrap();
+    assert_eq!(order, "0,1", "adjacency must outrank scatter: {order}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn persistent_search_unknown_name_is_error() {
     let d = db();
     let err = d
@@ -1035,7 +1062,23 @@ fn m9_chinese_100k_acceptance_parity() {
         .unwrap();
     eprintln!("M9 '苹果 股票' persistent: {p}");
     eprintln!("M9 '苹果 股票' ephemeral : {e}");
-    assert_eq!(p, e, "persistent must equal ephemeral at 100k-chinese scale");
+    // v0.6: '苹果 股票' is a 2-piece CJK query — the phrase arm fuses with the
+    // word arm, so persistent SCORES are RRF-scale and no longer byte-equal
+    // to the ephemeral BM25. The DOC ORDER must still match (uniform corpus
+    // → 0,1,2 under the (score desc, doc_id asc) contract). Exact parity
+    // keeps holding for phrase-inactive queries (see '9699' / '96' below).
+    let ids_p: Vec<&str> = p
+        .split(',')
+        .map(|x| x.split(':').next().unwrap_or(""))
+        .collect();
+    let ids_e: Vec<&str> = e
+        .split(',')
+        .map(|x| x.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ids_p, ids_e,
+        "persistent doc order must equal ephemeral at 100k-chinese scale"
+    );
     assert!(p != "NONE", "query must match docs");
 
     // 2) Scores are strictly POSITIVE (round(score,3)=0.0 is a rounding
@@ -1043,11 +1086,18 @@ fn m9_chinese_100k_acceptance_parity() {
     let smin: f64 = d
         .query_one("SELECT min(score) FROM tantivy_search_index('m9ci','苹果 股票', top_k:=3)")
         .unwrap();
-    let semin: f64 = d
-        .query_one("SELECT min(score) FROM bm25_search('big','苹果 股票', id_column:='doc_id', text_column:='body', language:='chinese', top_k:=3)")
-        .unwrap();
     assert!(smin > 0.0, "matching docs must score > 0, got {smin}");
-    assert_eq!(smin, semin, "scores must match the ephemeral engine exactly");
+    let scores: String = d.query_one(
+        "SELECT string_agg(score::VARCHAR, ',' ORDER BY doc_id) FROM tantivy_search_index('m9ci','苹果 股票', top_k:=3)"
+    ).unwrap();
+    let actual: Vec<f64> = scores.split(',').map(|s| s.parse().unwrap()).collect();
+    for (rank, score) in actual.iter().enumerate() {
+        let expected = 3.0 / (61.0 + rank as f64);
+        assert!((score - expected).abs() < 1e-12,
+                "word(1)+phrase(2) RRF score at rank {}: {score} vs {expected}", rank + 1);
+    }
+    // (Byte-exact score equality with ephemeral now only holds when no second
+    // arm fuses; an RRF-scale persistent score is by design for this query.)
 
     // 3) doc_id 0,1,2 is the CORRECT top-3: uniform tf (1x each) + uniform
     //    doc length (12 tokens) → exact tie across all 100k docs → the

@@ -39,7 +39,7 @@ use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 #[cfg(target_arch = "wasm32")]
 use tantivy::directory::RamDirectory;
-use tantivy::query::QueryParser;
+use tantivy::query::{PhraseQuery, QueryParser};
 use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, INDEXED, STORED};
 use tantivy::Term;
 use tantivy::tokenizer::{
@@ -792,6 +792,26 @@ fn prepare_query(query: &str, lang: &Lang) -> String {
         Lang::Chinese => segment_chinese_query(&sanitized),
         Lang::Snowball(_) => sanitized,
     }
+}
+
+/// The CJK pieces of a query, in order of occurrence: NFC-normalize, run the
+/// jieba analyzer (the SAME chain the index uses), drop empty/whitespace-only
+/// tokens, then keep only CJK pieces — Latin words and the whitespace tokens
+/// jieba emits between them are dropped. This is the input to the v0.6 phrase
+/// arm. Returns an empty `Vec` for the empty query.
+///
+/// The pieces are kept in their analyzer order; because only CJK pieces are
+/// retained, any whitespace inside the query is collapsed away (e.g.
+/// `"机器学习 模型"` → `[机器, 学习, 模型]`, the space gone) and mixed Latin
+/// drops out (`"kafka 消费者组"` → `[消费者, 组]`).
+pub fn phrase_pieces(query: &str) -> Vec<String> {
+    let q = nfc(query);
+    run_analyzer(chinese_analyzer(), &q)
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .filter(|p| p.chars().any(is_cjk))
+        .collect()
 }
 
 /// The tantivy version string, e.g. `"tantivy v0.24.2, index_format v7"`.
@@ -1704,7 +1724,10 @@ pub fn persistent_search_boosted(
                     searcher,
                     nq.as_ref(),
                     idx.id_field,
-                    limit.max(1).saturating_mul(2),
+                    // Full match set (see the phrase arm note): a limit*2
+                    // window over score ties samples arbitrarily and leaks
+                    // non-determinism into the RRF ranks.
+                    collect_limit,
                 ) {
                     ngram_hits = v;
                 }
@@ -1712,7 +1735,75 @@ pub fn persistent_search_boosted(
         }
     }
 
-    if ngram_hits.is_empty() {
+    // Optional phrase (adjacency) arm: for a Chinese query whose jieba pieces
+    // number >= 2, build a `PhraseQuery` over those pieces in order with
+    // slop 1 — matching documents where the pieces occur adjacently (the
+    // "continuous original text" semantics the PRD's gold labels use). It is
+    // a pure query-side arm: zero index changes. Any failure (construction or
+    // search) degrades to an empty arm — the remaining arms still fuse and
+    // the call never errors. Only CJK pieces are used, so Latin words and the
+    // whitespace tokens jieba emits between them are dropped; queries with
+    // more than 10 pieces never activate the arm (guards against constructing
+    // a giant phrase over a very long query).
+    let mut phrase_hits: Vec<(i64, f64)> = Vec::new();
+    if matches!(resolve_language(&idx.language), Ok(Lang::Chinese)) {
+        let pieces = phrase_pieces(query);
+        if (2..=10).contains(&pieces.len()) {
+            let terms: Vec<tantivy::Term> = pieces
+                .iter()
+                .map(|t| Term::from_field_text(idx.body_field, t))
+                .collect();
+            // tantivy 0.24.2 `PhraseQuery::new(Vec<Term>) -> PhraseQuery` (not
+            // a `Result`); it asserts terms.len() >= 2 and a single field,
+            // both guaranteed here. `set_slop(1)` allows a one-position gap.
+            let mut pq = PhraseQuery::new(terms);
+            pq.set_slop(1);
+            // collect_limit (the FULL match set, same contract as the word
+            // arm): TopDocs over score ties samples in arbitrary heap order,
+            // so a small limit*2 candidate window would hand the 2.0-weight
+            // boost to an arbitrary subset (m9: 100k tie-matching docs, any
+            // 6 of them). Collect everything, canonicalize below, then rank.
+            if let Ok(v) = top_hits(searcher, &pq, idx.id_field, collect_limit) {
+                phrase_hits = v;
+            }
+            // On Err (e.g. body field missing positions) the arm stays empty
+            // and the remaining arms still fuse — this arm never surfaces an
+            // error to the caller.
+        }
+    }
+
+    // Canonical per-arm ordering BEFORE fusion: tantivy's TopDocs breaks score
+    // ties arbitrarily (heap order), which would leak non-determinism into RRF
+    // ranks — and, on a uniform corpus, into the final order. Sorting every
+    // arm with the documented comparator (score desc, doc_id asc) makes ranks
+    // stable under ties (this also removes the v0.5 wordpair-MRR jitter the
+    // sigil review flagged: 0.391 vs 0.387 across rebuilds).
+    fn canonicalize(hits: &mut [(i64, f64)]) {
+        hits.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+    }
+    canonicalize(&mut word_hits);
+    canonicalize(&mut phrase_hits);
+    canonicalize(&mut ngram_hits);
+
+    // Weighted Reciprocal Rank Fusion (k = 60) across the (up to) three arms.
+    // The word and n-gram arms keep the v0.5 weight of 1.0; the phrase arm is
+    // deliberately weighted 2.0 so an adjacency match outranks a same-rank
+    // word-only hit (PRD: 排序 — phrase 命中被 BM25 稀释, 需要权重优势). The
+    // v0.5 "n-gram empty → word-only ordering preserved exactly" contract
+    // survives whenever the phrase arm is also inactive (non-Chinese or < 2
+    // pieces): both new arms are empty and we take the same word-only early
+    // return as before. All arms empty → empty result (same as v0.5).
+    let word_empty = word_hits.is_empty();
+    let ngram_empty = ngram_hits.is_empty();
+    let phrase_empty = phrase_hits.is_empty();
+    if word_empty && ngram_empty && phrase_empty {
+        return Ok(Vec::new());
+    }
+    if ngram_empty && phrase_empty {
         word_hits.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1726,11 +1817,23 @@ pub fn persistent_search_boosted(
     }
 
     let mut fused: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
-    for (rank, (id, _)) in word_hits.iter().enumerate() {
-        *fused.entry(*id).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
+    let w_word: f64 = 1.0;
+    let w_phrase: f64 = 2.0;
+    let w_ngram: f64 = 1.0;
+    if !word_empty {
+        for (rank, (id, _)) in word_hits.iter().enumerate() {
+            *fused.entry(*id).or_insert(0.0) += w_word / (60.0 + (rank + 1) as f64);
+        }
     }
-    for (rank, (id, _)) in ngram_hits.iter().enumerate() {
-        *fused.entry(*id).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
+    if !phrase_empty {
+        for (rank, (id, _)) in phrase_hits.iter().enumerate() {
+            *fused.entry(*id).or_insert(0.0) += w_phrase / (60.0 + (rank + 1) as f64);
+        }
+    }
+    if !ngram_empty {
+        for (rank, (id, _)) in ngram_hits.iter().enumerate() {
+            *fused.entry(*id).or_insert(0.0) += w_ngram / (60.0 + (rank + 1) as f64);
+        }
     }
     let mut hits: Vec<Hit> = fused
         .into_iter()
@@ -2295,6 +2398,83 @@ mod tests {
         assert!(!mixed.is_empty(), "mixed line must produce grams");
         assert_eq!(ngram_tokenizer_name(2, 3), "ngram_2_3");
         assert_eq!(ngram_tokenizer_name(1, 5), "ngram_1_5");
+    }
+
+    /// v0.6 phrase arm: jieba pieces of a Chinese query, in order, CJK-only.
+    /// The space inside "机器学习 模型" is collapsed away; mixed Latin in
+    /// "kafka 消费者组" is dropped, leaving only the CJK pieces in order.
+    #[test]
+    fn phrase_pieces_cjk_only_in_order() {
+        assert_eq!(
+            phrase_pieces("机器学习 模型"),
+            vec!["机器".to_string(), "学习".to_string(), "模型".to_string()]
+        );
+        assert_eq!(
+            phrase_pieces("kafka 消费者组"),
+            vec!["消费者".to_string(), "组".to_string()]
+        );
+        // A single CJK piece stays a single piece (the arm requires >= 2 to
+        // activate, but the helper reports the raw pieces).
+        assert_eq!(phrase_pieces("苹果"), vec!["苹果".to_string()]);
+        // Empty/whitespace-only query → no pieces.
+        assert!(phrase_pieces("").is_empty());
+        assert!(phrase_pieces("   ").is_empty());
+    }
+
+    /// v0.6 phrase arm construction must not panic for 2- and 3-piece Chinese
+    /// queries: build a persistent index and run a boosted search that
+    /// activates the phrase arm (Chinese + >= 2 pieces). The arm degrades to
+    /// empty on any failure rather than erroring, so these just have to
+    /// return a `Vec` without panicking.
+    #[test]
+    fn phrase_arm_constructs_for_2_and_3_piece_queries() {
+        let docs = vec![
+            // Doc A: the three pieces adjacent (the gold "continuous text").
+            Document::new(0, "机器学习模型需要持续调参".into()),
+            // Doc B: the same pieces separated by OTHER tokens. Whitespace
+            // does not create token-position gaps (jieba positions are token
+            // indices, and "机器 学习 模型" is still adjacent at 0,1,2), so
+            // real separation needs filler words: 机器(0) 很难(1) 学习(2)
+            // 完整(3) 模型(4) — gaps of 2, well past slop 1.
+            Document::new(1, "机器 很难 学习 完整 模型 体系".into()),
+        ];
+        let dir = tmp_dir("phrase_23");
+        let idx = create_persistent("phrase_23", &dir, "chinese", &docs).unwrap();
+
+        // 3 pieces (机器学习 模型) → arm activates.
+        let three = persistent_search_boosted(&idx, "机器学习 模型", 10, &[]).unwrap();
+        assert_eq!(
+            three.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
+            vec![0, 1],
+            "adjacent doc 0 must outrank scattered doc 1; both recalled"
+        );
+
+        // 2 pieces (机器 学习) → arm also activates.
+        let two = persistent_search_boosted(&idx, "机器 学习", 10, &[]).unwrap();
+        // Both docs contain 机器 and 学习; doc 0 has them adjacent.
+        assert_eq!(
+            two.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
+            vec![0, 1],
+            "two-piece phrase arm: adjacent doc 0 first"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phrase_arm_over_ten_pieces_preserves_bm25_scores() {
+        let query = std::iter::repeat_n("苹果", 11).collect::<Vec<_>>().join(" ");
+        assert_eq!(phrase_pieces(&query).len(), 11);
+        let docs = vec![Document::new(0, query.clone())];
+        let dir = tmp_dir("phrase_guard");
+        let idx = create_persistent("phrase_guard", &dir, "chinese", &docs).unwrap();
+        let persistent = persistent_search_boosted(&idx, &query, 10, &[]).unwrap();
+        let ephemeral = bm25_search(&docs, &query, "chinese", 10).unwrap();
+        assert_eq!(persistent.len(), 1);
+        assert_eq!(persistent[0].doc_id, ephemeral[0].doc_id);
+        assert_eq!(persistent[0].score, ephemeral[0].score,
+                   "11 pieces must disable phrase fusion and preserve BM25");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
