@@ -43,7 +43,8 @@ use tantivy::query::QueryParser;
 use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, INDEXED, STORED};
 use tantivy::Term;
 use tantivy::tokenizer::{
-    Language as TvLanguage, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer,
+    Language as TvLanguage, LowerCaser, NgramTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer,
+    TextAnalyzer,
     Token, TokenStream, Tokenizer,
 };
 use tantivy::{doc, Index, IndexReader, Searcher, TantivyDocument};
@@ -421,6 +422,23 @@ fn chinese_analyzer() -> TextAnalyzer {
         .filter(RemoveLongFilter::limit(40))
         .filter(LowerCaser)
         .build()
+}
+
+/// Build a character n-gram analyzer: `min..=max` code-point gram, lowercased,
+/// over-long tokens dropped. Used by the optional `body_ngram` field so that
+/// CJK substrings / identifiers that are not words are still searchable.
+fn ngram_analyzer(min: usize, max: usize) -> TextAnalyzer {
+    let tok = NgramTokenizer::new(min, max, false)
+        .unwrap_or_else(|_| NgramTokenizer::new(2, 3, false).expect("2,3 is a valid ngram range"));
+    TextAnalyzer::builder(tok)
+        .filter(RemoveLongFilter::limit(40))
+        .filter(LowerCaser)
+        .build()
+}
+
+/// The tokenizer registry key for an n-gram range: `ngram_2_3`.
+fn ngram_tokenizer_name(min: usize, max: usize) -> String {
+    format!("ngram_{min}_{max}")
 }
 
 /// The analyzer pipeline for a resolved [`Lang`]: Snowball stemmer for the 18
@@ -1059,6 +1077,11 @@ pub struct PersistentIndex {
     /// V3 extra text fields (name -> field handle), restored from the meta
     /// sidecar on reopen. Empty for V2 indexes.
     pub extra_fields: Vec<(String, Field)>,
+    /// Optional character n-gram field (`body_ngram`) for substring/CJK recall.
+    pub ngram_field: Option<Field>,
+    /// The n-gram range this index was built with (`0,0` = disabled).
+    pub ngram_min: usize,
+    pub ngram_max: usize,
     /// The resolved (alias-normalized) language id the index was built with,
     /// e.g. `"chinese"`.
     pub language: String,
@@ -1162,7 +1185,7 @@ pub fn create_persistent(
     lang: &str,
     docs: &[Document],
 ) -> Result<PersistentIndex> {
-    create_persistent_multifield(name, dir, lang, docs, &[], WriterBudget::auto())
+    create_persistent_multifield(name, dir, lang, docs, &[], WriterBudget::auto(), None)
 }
 
 /// V3 multi-field create: `extra_fields` names additional text fields; each
@@ -1177,7 +1200,17 @@ pub fn create_persistent_multifield(
     docs: &[Document],
     extra_fields: &[String],
     budget: WriterBudget,
+    ngram: Option<(usize, usize)>,
 ) -> Result<PersistentIndex> {
+    let ngram = match ngram {
+        Some((min, max)) if min >= 1 && max >= min && max <= 5 => Some((min, max)),
+        Some((0, 0)) | None => None,
+        Some((min, max)) => {
+            return Err(SearchError::Internal(format!(
+                "invalid ngram range ({min},{max}); expected 1 <= min <= max <= 5"
+            )))
+        }
+    };
     // Validate extra-field names once, up front.
     let mut seen = std::collections::HashSet::new();
     for f in extra_fields {
@@ -1238,6 +1271,17 @@ pub fn create_persistent_multifield(
             .set_index_option(IndexRecordOption::WithFreqsAndPositions),
     );
     let body_field = sb.add_text_field("body", text_opts.clone());
+    // Optional character n-gram field: same text, different tokenizer, so a
+    // CJK substring / identifier that is not a jieba word is still indexed.
+    let ngram_name = ngram.map(|(min, max)| ngram_tokenizer_name(min, max));
+    let ngram_field = ngram_name.as_ref().map(|n| {
+        let opts = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer(n.as_str())
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+        );
+        sb.add_text_field("body_ngram", opts)
+    });
     let mut extra_field_handles: Vec<(String, Field)> = Vec::new();
     for f in &extra_fields {
         extra_field_handles.push((f.clone(), sb.add_text_field(f, text_opts.clone())));
@@ -1266,12 +1310,18 @@ pub fn create_persistent_multifield(
                 .map_err(|e| SearchError::Internal(format!("[wasm-step create-in-ram] {e}")))?
         };
         index.tokenizers().register(ANALYZER, analyzer_for(&l));
+        if let (Some(n), Some((min, max))) = (&ngram_name, ngram) {
+            index.tokenizers().register(n.as_str(), ngram_analyzer(min, max));
+        }
         let mut writer =
             tantivy::SingleSegmentIndexWriter::new(index, EPHEMERAL_WRITER_HEAP)
                 .map_err(|e| SearchError::Internal(format!("[wasm-step writer-new] {e}")))?;
         for d in docs {
             let text = nfc(&d.text);
             let mut bd = doc!(id_field => d.id, body_field => text.as_str());
+            if let Some(f) = ngram_field {
+                bd.add_field_value(f, text.as_str());
+            }
             for (fname, f) in &extra_field_handles {
                 if let Some((_, v)) = d.extras.iter().find(|(k, _)| k == fname) {
                     let vv = nfc(v);
@@ -1294,10 +1344,12 @@ pub fn create_persistent_multifield(
 
         // Provenance sidecar lives in the RAM directory (no fs on wasm32).
         let meta = format!(
-            "{{\"name\":{},\"language\":{},\"extra_fields\":{}}}",
+            "{{\"name\":{},\"language\":{},\"extra_fields\":{},\"ngram_min\":{},\"ngram_max\":{}}}",
             serde_json::to_string(name).map_err(|e| SearchError::Internal(e.to_string()))?,
             serde_json::to_string(lang_id(&l)).map_err(|e| SearchError::Internal(e.to_string()))?,
-            serde_json::to_string(&extra_fields).map_err(|e| SearchError::Internal(e.to_string()))?
+            serde_json::to_string(&extra_fields).map_err(|e| SearchError::Internal(e.to_string()))?,
+            ngram.map(|(m, _)| m).unwrap_or(0),
+            ngram.map(|(_, m)| m).unwrap_or(0)
         );
         use tantivy::directory::Directory;
         index
@@ -1315,6 +1367,9 @@ pub fn create_persistent_multifield(
             id_field,
             body_field,
             extra_fields: extra_field_handles,
+            ngram_field,
+            ngram_min: ngram.map(|(m, _)| m).unwrap_or(0),
+            ngram_max: ngram.map(|(_, m)| m).unwrap_or(0),
             language: lang_id(&l).to_string(),
             num_docs,
         });
@@ -1337,6 +1392,9 @@ pub fn create_persistent_multifield(
     #[cfg(not(target_arch = "wasm32"))]
     {
     index.tokenizers().register(ANALYZER, analyzer_for(&l));
+    if let (Some(n), Some((min, max))) = (&ngram_name, ngram) {
+        index.tokenizers().register(n.as_str(), ngram_analyzer(min, max));
+    }
 
     // Bulk path: pool size comes from the caller's WriterBudget. A budget
     // below 15 MB per thread would silently collapse the pool inside tantivy.
@@ -1347,6 +1405,9 @@ pub fn create_persistent_multifield(
         // NFC before indexing (same contract as bm25_search).
         let text = nfc(&d.text);
         let mut bd = doc!(id_field => d.id, body_field => text.as_str());
+        if let Some(f) = ngram_field {
+            bd.add_field_value(f, text.as_str());
+        }
         for (fname, f) in &extra_field_handles {
             if let Some((_, v)) = d.extras.iter().find(|(k, _)| k == fname) {
                 let vv = nfc(v);
@@ -1372,10 +1433,12 @@ pub fn create_persistent_multifield(
     // Provenance sidecar: a failure here fails the whole create (kept
     // symmetric with `open_persistent`, which requires the file).
     let meta = format!(
-        "{{\"name\":{},\"language\":{},\"extra_fields\":{}}}",
+        "{{\"name\":{},\"language\":{},\"extra_fields\":{},\"ngram_min\":{},\"ngram_max\":{}}}",
         serde_json::to_string(name).map_err(|e| SearchError::Internal(e.to_string()))?,
         serde_json::to_string(lang_id(&l)).map_err(|e| SearchError::Internal(e.to_string()))?,
-        serde_json::to_string(&extra_fields).map_err(|e| SearchError::Internal(e.to_string()))?
+        serde_json::to_string(&extra_fields).map_err(|e| SearchError::Internal(e.to_string()))?,
+        ngram.map(|(m, _)| m).unwrap_or(0),
+        ngram.map(|(_, m)| m).unwrap_or(0)
     );
     std::fs::write(dir.join(INDEX_META_FILE), meta).map_err(|e| {
         SearchError::Internal(format!(
@@ -1392,6 +1455,9 @@ pub fn create_persistent_multifield(
         id_field,
         body_field,
         extra_fields: extra_field_handles,
+        ngram_field,
+        ngram_min: ngram.map(|(m, _)| m).unwrap_or(0),
+        ngram_max: ngram.map(|(_, m)| m).unwrap_or(0),
         language: lang_id(&l).to_string(),
         num_docs,
     })
@@ -1472,6 +1538,22 @@ pub fn open_persistent(name: &str, dir: &Path) -> Result<PersistentIndex> {
         })
         .unwrap_or_default();
 
+    // Optional n-gram field recorded at create time (absent in V2/V3 sidecars).
+    let ngram_min = meta
+        .get("ngram_min")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let ngram_max = meta
+        .get("ngram_max")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let ngram = (ngram_min >= 1 && ngram_max >= ngram_min).then_some((ngram_min, ngram_max));
+    if let Some((min, max)) = ngram {
+        index
+            .tokenizers()
+            .register(&ngram_tokenizer_name(min, max), ngram_analyzer(min, max));
+    }
+
     let schema = index.schema();
     let id_field = schema.get_field("id").map_err(|e| {
         SearchError::Internal(format!(
@@ -1495,6 +1577,15 @@ pub fn open_persistent(name: &str, dir: &Path) -> Result<PersistentIndex> {
         })?;
         extra_fields.push((n.clone(), f));
     }
+    let ngram_field = match ngram {
+        Some(_) => Some(schema.get_field("body_ngram").map_err(|e| {
+            SearchError::Internal(format!(
+                "index at '{}' records ngram {ngram_min},{ngram_max} but the schema lacks 'body_ngram' ({e})",
+                dir.display()
+            ))
+        })?),
+        None => None,
+    };
 
     let reader = index
         .reader()
@@ -1510,6 +1601,9 @@ pub fn open_persistent(name: &str, dir: &Path) -> Result<PersistentIndex> {
         id_field,
         body_field,
         extra_fields,
+        ngram_field,
+        ngram_min,
+        ngram_max,
         language,
         num_docs,
     })
@@ -1522,6 +1616,30 @@ pub fn open_persistent(name: &str, dir: &Path) -> Result<PersistentIndex> {
 /// bit-identical to an ephemeral `bm25_search` over the same corpus with the
 /// same parameters. Empty/blank query → no hits; malformed query →
 /// [`SearchError::BadQuery`].
+/// Collect up to `limit` hits for a parsed query as `(doc_id, score)`.
+fn top_hits(
+    searcher: &Searcher,
+    parsed: &dyn tantivy::query::Query,
+    id_field: Field,
+    limit: usize,
+) -> Result<Vec<(i64, f64)>> {
+    let top = searcher
+        .search(parsed, &TopDocs::with_limit(limit))
+        .map_err(|e| SearchError::Internal(e.to_string()))?;
+    let mut out = Vec::with_capacity(top.len());
+    for (score, addr) in top {
+        let stored: TantivyDocument = searcher
+            .doc(addr)
+            .map_err(|e| SearchError::Internal(e.to_string()))?;
+        let doc_id = stored
+            .get_first(id_field)
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| SearchError::Internal("stored doc missing id".into()))?;
+        out.push((doc_id, score as f64));
+    }
+    Ok(out)
+}
+
 pub fn persistent_search(
     idx: &PersistentIndex,
     query: &str,
@@ -1569,25 +1687,55 @@ pub fn persistent_search_boosted(
     // Keep the FULL match set before the cutoff (same contract as bm25_search:
     // TopDocs makes no stability promise for equal scores at the limit).
     let collect_limit = limit.max(1).max(idx.num_docs);
-    let top = searcher
-        .search(&parsed, &TopDocs::with_limit(collect_limit))
-        .map_err(|e| SearchError::Internal(e.to_string()))?;
+    let mut word_hits = top_hits(searcher, parsed.as_ref(), idx.id_field, collect_limit)?;
 
-    let mut hits = Vec::with_capacity(top.len().min(limit.max(1)));
-    for (score, addr) in top {
-        let stored: TantivyDocument = searcher
-            .doc(addr)
-            .map_err(|e| SearchError::Internal(e.to_string()))?;
-        let doc_id = stored
-            .get_first(idx.id_field)
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| SearchError::Internal("stored doc missing id".into()))?;
-        hits.push(Hit {
-            doc_id,
-            score: score as f64,
-        });
+    // Optional n-gram arm: character-level recall for CJK substrings and
+    // identifiers that jieba's word index cannot see. Fused with the word arm
+    // by Reciprocal Rank Fusion (k = 60); when the n-gram arm is empty the
+    // legacy word-only ordering (score desc, id asc) is preserved exactly.
+    let mut ngram_hits: Vec<(i64, f64)> = Vec::new();
+    if let Some(nf) = idx.ngram_field {
+        let qlen = nfc(query).chars().count();
+        if qlen >= idx.ngram_min.max(1) {
+            let mut np = QueryParser::for_index(searcher.index(), vec![nf]);
+            np.set_conjunction_by_default();
+            if let Ok(nq) = np.parse_query(&sanitize_query(&nfc(query))) {
+                if let Ok(v) = top_hits(
+                    searcher,
+                    nq.as_ref(),
+                    idx.id_field,
+                    limit.max(1).saturating_mul(2),
+                ) {
+                    ngram_hits = v;
+                }
+            }
+        }
     }
-    // Deterministic tie-break over the FULL match set before truncating.
+
+    if ngram_hits.is_empty() {
+        word_hits.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        word_hits.truncate(limit);
+        return Ok(word_hits
+            .into_iter()
+            .map(|(doc_id, score)| Hit { doc_id, score })
+            .collect());
+    }
+
+    let mut fused: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+    for (rank, (id, _)) in word_hits.iter().enumerate() {
+        *fused.entry(*id).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
+    }
+    for (rank, (id, _)) in ngram_hits.iter().enumerate() {
+        *fused.entry(*id).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
+    }
+    let mut hits: Vec<Hit> = fused
+        .into_iter()
+        .map(|(doc_id, score)| Hit { doc_id, score })
+        .collect();
     hits.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -1650,6 +1798,12 @@ pub fn update_persistent_multifield(
     // per-process) — re-register, mirroring `open_persistent`.
     let l = resolve_language(&idx.language)?;
     index.tokenizers().register(ANALYZER, analyzer_for(&l));
+    if idx.ngram_field.is_some() {
+        let (min, max) = (idx.ngram_min, idx.ngram_max);
+        index
+            .tokenizers()
+            .register(&ngram_tokenizer_name(min, max), ngram_analyzer(min, max));
+    }
 
     let schema = index.schema();
     let id_field = schema
@@ -1679,6 +1833,9 @@ pub fn update_persistent_multifield(
         writer.delete_term(Term::from_field_i64(id_field, *id));
         let text = nfc(text);
         let mut bd = doc!(id_field => *id, body_field => text.as_str());
+        if let Some(f) = idx.ngram_field {
+            bd.add_field_value(f, text.as_str());
+        }
         for (fname, f) in &idx.extra_fields {
             if let Some((_, v)) = extras.iter().find(|(k, _)| k == fname) {
                 let vv = nfc(v);
@@ -1724,6 +1881,9 @@ impl PersistentIndex {
             id_field: self.id_field,
             body_field: self.body_field,
             extra_fields: self.extra_fields.clone(),
+            ngram_field: self.ngram_field,
+            ngram_min: self.ngram_min,
+            ngram_max: self.ngram_max,
             language: self.language.clone(),
             num_docs: docs,
         }
@@ -2110,6 +2270,33 @@ mod tests {
         assert!(hit > 0.0, "bm25_score must see the segmented query; got {hit}");
     }
 
+    /// v0.5 n-gram arm: the analyzer emits sliding 2..=3 character grams
+    /// (lowercased, never 1-grams), and the registry key encodes the range.
+    /// This is the in-repo pin for the substring recall the arm exists for.
+    #[test]
+    fn ngram_analyzer_emits_sliding_2_and_3_grams() {
+        // "苹果手机" (4 CJK chars) → 2-grams 苹果/果手/手机 + 3-grams 苹果手/果手机.
+        let toks = run_analyzer(ngram_analyzer(2, 3), "苹果手机");
+        let mut got = toks.clone();
+        got.sort();
+        let mut want: Vec<&str> = vec!["苹果", "果手", "手机", "苹果手", "果手机"];
+        want.sort();
+        assert_eq!(got, want, "sliding 2/3-grams over the NFC text");
+        assert!(
+            toks.iter().all(|t| (2..=3).contains(&t.chars().count())),
+            "no 1-grams, nothing longer than max: {toks:?}"
+        );
+        // Mixed CJK/latin input still only yields in-range grams.
+        let mixed = run_analyzer(ngram_analyzer(2, 3), "a概算b");
+        assert!(
+            mixed.iter().all(|t| (2..=3).contains(&t.chars().count())),
+            "{mixed:?}"
+        );
+        assert!(!mixed.is_empty(), "mixed line must produce grams");
+        assert_eq!(ngram_tokenizer_name(2, 3), "ngram_2_3");
+        assert_eq!(ngram_tokenizer_name(1, 5), "ngram_1_5");
+    }
+
     #[test]
     fn supported_languages_marks_chinese_jieba() {
         assert!(SUPPORTED_LANGUAGES.contains(&"chinese"));
@@ -2287,6 +2474,7 @@ mod tests {
             &docs,
             &[],
             WriterBudget::with_threads(1),
+            None,
         )
         .unwrap();
         let many = create_persistent_multifield(
@@ -2296,6 +2484,7 @@ mod tests {
             &docs,
             &[],
             WriterBudget::with_threads(WRITER_MAX_THREADS),
+            None,
         )
         .unwrap();
         assert_eq!(one.num_docs, many.num_docs);
@@ -2351,7 +2540,7 @@ mod tests {
         ] {
             let dir = tmp_dir(&format!("ab_{}", label.split(' ').next().unwrap()));
             let t0 = std::time::Instant::now();
-            let idx = create_persistent_multifield("ix", &dir, "english", &docs, &[], budget)
+            let idx = create_persistent_multifield("ix", &dir, "english", &docs, &[], budget, None)
                 .expect("build index");
             let secs = t0.elapsed().as_secs_f64();
             let hits: Vec<i64> = persistent_search(&idx, "rayon", 10)

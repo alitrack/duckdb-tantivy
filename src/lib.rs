@@ -594,6 +594,8 @@ struct CreateBind {
     language: String,
     path: String,
     extra_fields: Vec<String>,
+    /// Optional character n-gram field range (`None` = disabled).
+    ngram: Option<(usize, usize)>,
     /// Indexing pool sizing for the bulk write (see `search::WriterBudget`).
     budget: search::WriterBudget,
 }
@@ -732,6 +734,28 @@ quack_rs::table_bind_callback!(create_bind, |info| {
             }
         };
 
+        // Optional character n-gram field: 0/0 = off, else 1 <= min <= max <= 5.
+        let ngram_min = bind_info
+            .get_named_parameter_value("ngram_min")
+            .as_i64()
+            .unwrap_or(0);
+        let ngram_max = bind_info
+            .get_named_parameter_value("ngram_max")
+            .as_i64()
+            .unwrap_or(0);
+        let ngram = match (ngram_min, ngram_max) {
+            (0, 0) => None,
+            (min, max) if min >= 1 && max >= min && max <= 5 => {
+                Some((min as usize, max as usize))
+            }
+            _ => {
+                bind_info.set_error(
+                    "tantivy_create_index: ngram_min/ngram_max must be 0/0 (off) or 1 <= min <= max <= 5",
+                );
+                return;
+            }
+        };
+
         bind_info
             .add_result_column("name", TypeId::Varchar)
             .add_result_column("path", TypeId::Varchar)
@@ -748,6 +772,7 @@ quack_rs::table_bind_callback!(create_bind, |info| {
                 language,
                 path,
                 extra_fields,
+                ngram,
                 budget,
             },
         );
@@ -1027,6 +1052,7 @@ quack_rs::table_init_callback!(create_init, |info| {
             &docs,
             &bind.extra_fields,
             bind.budget,
+            bind.ngram,
         ) {
             Ok(i) => i,
             Err(e) => {
@@ -3176,6 +3202,8 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
             .named_param("extra_fields", TypeId::Varchar)
             .named_param("writer_heap_mb", TypeId::BigInt)
             .named_param("writer_threads", TypeId::BigInt)
+            .named_param("ngram_min", TypeId::BigInt)
+            .named_param("ngram_max", TypeId::BigInt)
             .bind(create_bind)
             .init(create_init)
             .scan(create_scan),

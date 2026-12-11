@@ -585,6 +585,145 @@ fn persistent_search_chinese_matches_bm25() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// v0.5 n-gram arm (ngram_min/ngram_max): CJK substrings that span jieba word
+// boundaries are invisible to the word index ('果手' inside '苹果手机' is not
+// a token, and 果/手 never appear standalone) — the body_ngram arm is what
+// makes them searchable. These tests pin that the arm is load-bearing, that
+// real words still hit, and that save/load keeps the n-gram range in the
+// meta sidecar (old indexes without the keys keep word-only behavior).
+// ─────────────────────────────────────────────────────────────────────────────
+
+const NG_CORPUS: &str = r#"
+CREATE OR REPLACE TABLE zh_ng_docs(doc_id BIGINT, body VARCHAR);
+INSERT INTO zh_ng_docs VALUES
+  (0, '本季度发布了新款苹果手机,供应链成本上升,利润承压'),
+  (1, '机器学习模型需要持续调参与监控,否则性能会漂移'),
+  (2, '成本核算与预算审批流程已经全面数字化,效率提升明显');
+"#;
+
+#[test]
+fn ngram_substring_recall_and_word_only_gap() {
+    let d = db();
+    d.execute_batch(NG_CORPUS).unwrap();
+    let dir_on = persist_dir("zhng_on");
+    let dir_off = persist_dir("zhng_off");
+    d.execute_batch(&format!(
+        "SELECT * FROM tantivy_create_index('ng_on','zh_ng_docs', id_column:='doc_id', text_column:='body', language:='chinese', path:='{dir_on}', ngram_min:=2, ngram_max:=3)"
+    ))
+    .unwrap();
+    d.execute_batch(&format!(
+        "SELECT * FROM tantivy_create_index('ng_off','zh_ng_docs', id_column:='doc_id', text_column:='body', language:='chinese', path:='{dir_off}')"
+    ))
+    .unwrap();
+
+    // Case 1 — cross-boundary substring: '果手' spans the 苹果|手机 boundary;
+    // no jieba token equals it (and 果/手 never occur standalone), so the
+    // word-only index cannot see it at all. The n-gram arm finds doc 0.
+    let off: String = d
+        .query_one(
+            "SELECT COALESCE(string_agg(doc_id::VARCHAR, ','), 'NONE') FROM tantivy_search_index('ng_off','果手', top_k:=10)",
+        )
+        .unwrap();
+    assert_eq!(
+        off, "NONE",
+        "word-only index must miss the cross-boundary substring: {off}"
+    );
+    let on: String = d
+        .query_one(
+            "SELECT COALESCE(string_agg(doc_id::VARCHAR, ','), 'NONE') FROM tantivy_search_index('ng_on','果手', top_k:=10)",
+        )
+        .unwrap();
+    assert_eq!(on, "0", "n-gram index must hit the substring's doc: {on}");
+
+    // Case 2 — a REAL word the word index still misses: jieba segments this
+    // corpus as 供应链|成本上升|利润 and 成本核算|与|预算|… — 成本 never occurs
+    // as a standalone token, so a word-only index cannot answer 成本 either.
+    // The n-gram arm closes this class too (the 成本 grams are present).
+    let off2: String = d
+        .query_one(
+            "SELECT COALESCE(string_agg(doc_id::VARCHAR, ',' ORDER BY doc_id), 'NONE') FROM tantivy_search_index('ng_off','成本', top_k:=10)",
+        )
+        .unwrap();
+    assert_eq!(
+        off2, "NONE",
+        "word-only index misses 成本 (jieba merged it into 成本上升/成本核算): {off2}"
+    );
+    let on2: String = d
+        .query_one(
+            "SELECT COALESCE(string_agg(doc_id::VARCHAR, ',' ORDER BY doc_id), 'NONE') FROM tantivy_search_index('ng_on','成本', top_k:=10)",
+        )
+        .unwrap();
+    assert_eq!(
+        on2, "0,2",
+        "n-gram index must answer 成本 via its grams: {on2}"
+    );
+
+    // Case 3 — words that ARE corpus tokens keep hitting BOTH indexes (the
+    // word arm is unchanged by the n-gram arm).
+    for (name, q, want) in [
+        ("ng_on", "苹果", "0"),
+        ("ng_off", "苹果", "0"),
+        ("ng_on", "预算", "2"),
+        ("ng_off", "预算", "2"),
+    ] {
+        let w: String = d
+            .query_one(&format!(
+                "SELECT COALESCE(string_agg(doc_id::VARCHAR, ',' ORDER BY doc_id), 'NONE') FROM tantivy_search_index('{name}','{q}', top_k:=10)"
+            ))
+            .unwrap();
+        assert_eq!(w, want, "word {q} on {name}: {w}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_on);
+    let _ = std::fs::remove_dir_all(&dir_off);
+}
+
+#[test]
+fn ngram_save_load_keeps_meta_and_recall() {
+    let d = db();
+    d.execute_batch(NG_CORPUS).unwrap();
+    let base = std::env::temp_dir()
+        .join(format!("duckdb_tantivy_persist_{}_ng_svload", std::process::id()));
+    let dir_a = base.join("a");
+    let dir_b = base.join("b");
+    let _ = std::fs::remove_dir_all(&base);
+
+    d.execute_batch(&format!(
+        "SELECT * FROM tantivy_create_index('ng_sv','zh_ng_docs', id_column:='doc_id', text_column:='body', language:='chinese', path:='{}', ngram_min:=2, ngram_max:=3)",
+        dir_a.display()
+    ))
+    .unwrap();
+    // Full copy incl. the meta sidecar.
+    d.execute_batch(&format!(
+        "SELECT * FROM tantivy_save_index('ng_sv', path:='{}')",
+        dir_b.display()
+    ))
+    .unwrap();
+    let meta = std::fs::read_to_string(dir_b.join(search_meta_name())).unwrap();
+    assert!(
+        meta.contains("\"ngram_min\":2") && meta.contains("\"ngram_max\":3"),
+        "saved meta must record the n-gram range: {meta}"
+    );
+    // Load the copy under a new name → substring recall survives the trip.
+    d.execute_batch(&format!(
+        "SELECT * FROM tantivy_load_index('ng_sv_loaded', path:='{}')",
+        dir_b.display()
+    ))
+    .unwrap();
+    let hits: String = d
+        .query_one(
+            "SELECT COALESCE(string_agg(doc_id::VARCHAR, ','), 'NONE') FROM tantivy_search_index('ng_sv_loaded','果手', top_k:=10)",
+        )
+        .unwrap();
+    assert_eq!(
+        hits, "0",
+        "loaded n-gram index must still hit the substring: {hits}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn persistent_search_unknown_name_is_error() {
     let d = db();
