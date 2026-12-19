@@ -8,7 +8,6 @@
 // it and returns vectors/hits back to DuckDB.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use libduckdb_sys::{
@@ -43,15 +42,8 @@ mod getrandom_custom;
 //
 // Consequences, and how each is made safe (this was the P0 review finding):
 //
-//   * **One database per process.** The dedicated connection is bound to the
-//     FIRST database that loaded the extension. If a *second, different*
-//     database loads it, `register_all` flips `MULTI_DB` and every
-//     `bm25_search` thereafter fails with a clear error — so a query issued
-//     through the second database can no longer silently read the first
-//     database's tables. (True per-database dispatch is impossible in C-API
-//     v1.2.0: a callback cannot recover its own `duckdb_database`. The proper
-//     fix is to run corpus acquisition through the caller's query plan, which
-//     removes the dedicated connection entirely — tracked as a v0.2 task.)
+//   * Only the first registration may run SQL on the dedicated connection.
+//     All registrations can load/search their own persistent indexes.
 //
 //   * **Transaction visibility.** The dedicated connection has its own
 //     transaction snapshot, so `bm25_search` does NOT see the caller's
@@ -68,16 +60,7 @@ mod getrandom_custom;
 
 /// The one dedicated connection, opened from the first `LOAD`'s database.
 static SESSION: OnceLock<Mutex<OwnedConnection>> = OnceLock::new();
-/// The `duckdb_database` that `SESSION` belongs to (the first loader). Used to
-/// detect when a *second, different* database loads the extension. An
-/// `AtomicPtr` rather than a `OnceLock` around a raw pointer: raw pointers are
-/// neither `Send` nor `Sync`, so a `OnceLock` holding one cannot back a
-/// `static`. The null slot is claimed with a compare-exchange, which preserves
-/// the old race semantics (first caller wins; losers keep the winner's identity).
-static FIRST_DB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
-/// Set once a second, different database loads the extension. When set, every
-/// `bm25_search` fails loudly instead of reading the first database's tables.
-static MULTI_DB: AtomicBool = AtomicBool::new(false);
+static REGISTRATION: Mutex<()> = Mutex::new(());
 
 /// Non-zero while the *current thread* is executing a query on the dedicated
 /// connection. This is what makes re-entry detectable: a nested `bm25_search`
@@ -94,10 +77,7 @@ enum SessionError {
     /// A `bm25_search` is already running on this thread (re-entry via a view
     /// or nested table function).
     Reentrant,
-    /// The extension was loaded on more than one database in this process.
-    MultiDb,
-    /// The session connection was never initialized (should not happen after a
-    /// successful `LOAD`).
+    /// This database does not own the dedicated SQL connection.
     Unavailable,
 }
 
@@ -109,13 +89,7 @@ impl SessionError {
                  calling bm25_search while another bm25_search is executing on this \
                  thread); this is not supported"
             }
-            Self::MultiDb => {
-                "bm25_search: the tantivy extension was loaded on more than one database \
-                 in this process; v0.1 supports a single database instance, so searches \
-                 could not be attributed to a database (they would read the first \
-                 database's tables)"
-            }
-            Self::Unavailable => "bm25_search: the extension session is unavailable",
+            Self::Unavailable => "tantivy: only the first database can read source tables; load a saved index or use a separate process",
         }
     }
 }
@@ -148,12 +122,12 @@ struct SessionConn {
 /// Reach the dedicated connection for a query, or a clear [`SessionError`].
 /// The returned guard holds the session lock and sets the thread-local
 /// re-entry mark until it is dropped.
-fn session() -> Result<SessionConn, SessionError> {
+fn session(db: &DatabaseState) -> Result<SessionConn, SessionError> {
+    if !db.owns_session {
+        return Err(SessionError::Unavailable);
+    }
     if IN_QUERY.with(|c| c.get()) {
         return Err(SessionError::Reentrant);
-    }
-    if MULTI_DB.load(Ordering::SeqCst) {
-        return Err(SessionError::MultiDb);
     }
     let m = SESSION.get().ok_or(SessionError::Unavailable)?;
     // `.lock()` (not `try_lock`): cross-thread concurrency on the single
@@ -174,44 +148,50 @@ fn reentry_marked() -> bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Process-global registry of persistent indexes (v0.3)
-//
-// `tantivy_create_index` / `tantivy_load_index` register a
-// `search::PersistentIndex` here by name; `tantivy_search_index` /
-// `tantivy_list` / `tantivy_save_index` read it. The registry is a
-// process-global `OnceLock<Mutex<..>>` (the duckdb-vss pattern): it outlives
-// any single database, and every access is a short-lived lock.
+// Database-local registry. Every registered function owns one Arc through
+// DuckDB extra_info. No raw database handle or pointer identity survives LOAD.
 //
 // Lock discipline (deadlock-free by construction):
 //   * the registry lock is held only long enough to clone/insert/collect
 //     `Arc`s — never across a search, a build, or a file copy;
 //   * the global lock order is session → build → registry. The search/list/
-//     save/load paths take ONLY the registry lock (never the session lock),
+//     save/load paths never take the session lock,
 //     so no lock cycle can form;
-//   * `CREATE_INDEX_LOCK` serializes index builds (wipe + write + register)
+//   * `CREATE_INDEX_LOCK` serializes builds, mutations, loads and saves
 //     so two concurrent builds of the same name cannot interleave in the
 //     index directory.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The one process-global registry of persistent indexes, keyed by name.
-static REGISTRY:
-    OnceLock<Mutex<HashMap<String, Arc<search::PersistentIndex>>>> = OnceLock::new();
-
-/// Serializes index builds (see the section note above).
 static CREATE_INDEX_LOCK: Mutex<()> = Mutex::new(());
 
-/// Borrow the registry (initializing it on first use).
-fn registry() -> &'static Mutex<HashMap<String, Arc<search::PersistentIndex>>> {
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+struct DatabaseState {
+    owns_session: bool,
+    indexes: Mutex<HashMap<String, Arc<search::PersistentIndex>>>,
 }
 
-/// Lock the registry, recovering from a poisoned lock: one panicking callback
-/// must not brick the registry for the rest of the process.
-fn registry_lock() -> MutexGuard<'static, HashMap<String, Arc<search::PersistentIndex>>> {
-    match registry().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
+impl DatabaseState {
+    fn registry(&self) -> MutexGuard<'_, HashMap<String, Arc<search::PersistentIndex>>> {
+        self.indexes.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+fn share_db(db: &Arc<DatabaseState>) -> *mut std::ffi::c_void {
+    Box::into_raw(Box::new(Arc::clone(db))).cast()
+}
+
+// SAFETY: only registered alongside share_db. DuckDB calls this once when
+// the last reference to that function's extra_info is released.
+unsafe extern "C" fn drop_db(data: *mut std::ffi::c_void) {
+    if !data.is_null() {
+        drop(unsafe { Box::from_raw(data.cast::<Arc<DatabaseState>>()) });
+    }
+}
+
+// SAFETY: the calling function must be registered with share_db and DuckDB
+// must still hold its extra_info. Clone before leaving the callback.
+unsafe fn callback_db(data: *mut std::ffi::c_void) -> Arc<DatabaseState> {
+    assert!(!data.is_null(), "missing tantivy registration state");
+    unsafe { Arc::clone(&*data.cast::<Arc<DatabaseState>>()) }
 }
 
 /// A conservative identifier check: `[A-Za-z_][A-Za-z0-9_]*`, optionally
@@ -273,6 +253,7 @@ struct Bm25State {
 quack_rs::table_bind_callback!(bm25_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         // table and query are the two required POSITIONAL parameters;
         // id_column / text_column / language / top_k are NAMED parameters with
         // defaults, read via get_named_parameter_value (None or NULL → default).
@@ -340,7 +321,7 @@ quack_rs::table_bind_callback!(bm25_bind, |info| {
                 "SELECT {id_column}::BIGINT, {text_column}::VARCHAR FROM {table} LIMIT 0"
             )
         };
-        match session() {
+        match session(&db) {
             Ok(sess) => match sess.con.query(&probe) {
                 Ok(_result) => {}
                 Err(e) => {
@@ -375,6 +356,7 @@ quack_rs::table_bind_callback!(bm25_bind, |info| {
 quack_rs::table_init_callback!(bm25_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<Bm25Bind>::get_from_init(info) else {
@@ -395,7 +377,7 @@ quack_rs::table_init_callback!(bm25_init, |info| {
         let mut docs: Vec<search::Document> = Vec::new();
         let mut seq: i64 = 0;
         {
-            let sess = match session() {
+            let sess = match session(&db) {
                 Ok(s) => s,
                 Err(e) => {
                     init_info.set_error(e.message());
@@ -569,14 +551,14 @@ quack_rs::table_scan_callback!(bm25_scan, |info, output| {
 //   → name VARCHAR, path VARCHAR, docs BIGINT, language VARCHAR
 //
 // Builds the persistent (on-disk, mmap-backed) index `name` from the rows of
-// `table` and registers it in the process-global registry. Corpus acquisition
+// `table` and registers it in the database-local registry. Corpus acquisition
 // follows the SAME rules as `bm25_search`: dedicated session connection (with
 // the re-entry mark), the MAX_DOCS / text-byte pre-checks before any
 // materialization, safe-identifier validation, NULL rows skipped. The index
 // is stored under `path` (default: `$TANTIVY_INDEX_DIR/<name>`, else
 // `.tantivy_index/<name>` in the current working directory); the directory is
-// caller-owned and wiped before each build (rebuild semantics, like CREATE OR
-// REPLACE — never a silent append). Rebuilding an already-registered name
+// caller-owned. Rebuilds require a dedicated directory for the same index.
+// Rebuilding an already-registered name
 // replaces its registry entry.
 //
 // bind  : validate name/table/columns/language; probe table on the session
@@ -624,6 +606,7 @@ fn setting_str(bind_info: &quack_rs::table::BindInfo, name: &str) -> Option<Stri
 quack_rs::table_bind_callback!(create_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let name = bind_info.get_parameter_value(0).as_str().unwrap_or_default();
         let table = bind_info.get_parameter_value(1).as_str().unwrap_or_default();
         let id_column = bind_info
@@ -706,7 +689,7 @@ quack_rs::table_bind_callback!(create_bind, |info| {
                 "SELECT {id_column}::BIGINT, {text_column}::VARCHAR{extra_sel} FROM {table} LIMIT 0"
             )
         };
-        match session() {
+        match session(&db) {
             Ok(sess) => match sess.con.query(&probe) {
                 Ok(_result) => {}
                 Err(e) => {
@@ -782,6 +765,7 @@ quack_rs::table_bind_callback!(create_bind, |info| {
 quack_rs::table_init_callback!(create_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<CreateBind>::get_from_init(info) else {
@@ -819,7 +803,7 @@ quack_rs::table_init_callback!(create_init, |info| {
         let mut docs: Vec<search::Document> = Vec::new();
         let mut seq: i64 = 0;
         {
-            let sess = match session() {
+            let sess = match session(&db) {
                 Ok(s) => s,
                 Err(e) => {
                     init_info.set_error(e.message());
@@ -1078,7 +1062,7 @@ quack_rs::table_init_callback!(create_init, |info| {
             done: false,
         };
         // Register: a rebuild replaces any previous entry under this name.
-        registry_lock().insert(out.name.clone(), Arc::new(idx));
+        db.registry().insert(out.name.clone(), Arc::new(idx));
 
         FfiInitData::<CreateState>::set(info, out);
     }
@@ -1173,6 +1157,7 @@ fn mutate_init_error(init_info: &mut InitInfo, info: duckdb_init_info, msg: &str
 fn mutate_bind_common(info: duckdb_bind_info, kind: MutateKind) -> Option<MutateBind> {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let name = bind_info
             .get_parameter_value(0)
             .as_str()
@@ -1190,7 +1175,7 @@ fn mutate_bind_common(info: duckdb_bind_info, kind: MutateKind) -> Option<Mutate
             ));
             return None;
         }
-        if !registry_lock().contains_key(&name) {
+        if !db.registry().contains_key(&name) {
             bind_info.set_error(&format!(
                 "{fcn}: no persistent index '{name}' is registered (tantivy_create_index or tantivy_load_index first)"
             ));
@@ -1290,6 +1275,7 @@ quack_rs::table_bind_callback!(remove_bind, |info| {
 fn mutate_init(info: duckdb_init_info) {
     unsafe {
         let mut init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<MutateBind>::get_from_init(info) else {
@@ -1314,7 +1300,7 @@ fn mutate_init(info: duckdb_init_info) {
         let mut delete_ids: Vec<i64> = Vec::new();
         let mut add: Vec<(i64, String, Vec<(String, String)>)> = Vec::new();
         {
-            let sess = match session() {
+            let sess = match session(&db) {
                 Ok(s) => s,
                 Err(e) => {
                     mutate_init_error(&mut init_info, info, e.message());
@@ -1445,7 +1431,7 @@ fn mutate_init(info: duckdb_init_info) {
         // same name must not interleave delete/add/commit in the directory.
         let _build_guard = CREATE_INDEX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let idx = {
-            let idx_arc = match registry_lock().get(&bind.name).cloned() {
+            let idx_arc = match db.registry().get(&bind.name).cloned() {
                 Some(a) => a,
                 None => {
                     mutate_init_error(
@@ -1476,7 +1462,7 @@ fn mutate_init(info: duckdb_init_info) {
         // REPLACE the registry entry: the pinned searcher snapshot in the old
         // object predates this commit, so a search through it would still see
         // the pre-mutation index.
-        registry_lock().insert(out_name.clone(), std::sync::Arc::new(idx));
+        db.registry().insert(out_name.clone(), std::sync::Arc::new(idx));
 
         FfiInitData::<MutateState>::set(
             info,
@@ -1557,6 +1543,7 @@ struct StatsState {
 quack_rs::table_bind_callback!(stats_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let name = bind_info.get_parameter_value(0).as_str().unwrap_or_default();
         let query = bind_info.get_parameter_value(1).as_str().unwrap_or_default();
 
@@ -1566,7 +1553,7 @@ quack_rs::table_bind_callback!(stats_bind, |info| {
             );
             return;
         }
-        if !registry_lock().contains_key(&name) {
+        if !db.registry().contains_key(&name) {
             bind_info.set_error(&format!(
                 "tantivy_stats: no persistent index '{name}' is registered; \
                  create it with tantivy_create_index or tantivy_load_index \
@@ -1599,13 +1586,14 @@ quack_rs::table_bind_callback!(stats_bind, |info| {
 quack_rs::table_init_callback!(stats_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         // The estimate runs at INIT (bind data is reachable here, not in
         // scan — the codebase's pattern for single-row functions whose work
         // depends on bind parameters). The scan callback then only emits.
         let est = FfiBindData::<StatsBind>::get_from_init(info).and_then(|bind| {
-            let idx: Arc<search::PersistentIndex> = registry_lock().get(&bind.name).cloned()?;
+            let idx: Arc<search::PersistentIndex> = db.registry().get(&bind.name).cloned()?;
             search::estimate_search(&idx, &bind.query).ok()
         });
 
@@ -1723,6 +1711,7 @@ fn parse_f32_json(s: &str) -> Result<Vec<f32>, String> {
 quack_rs::table_bind_callback!(rrf_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let fts_name = bind_info.get_parameter_value(0).as_str().unwrap_or_default().to_string();
         let fts_query = bind_info.get_parameter_value(1).as_str().unwrap_or_default().to_string();
         let vec_dir = bind_info.get_parameter_value(2).as_str().unwrap_or_default().to_string();
@@ -1747,7 +1736,7 @@ quack_rs::table_bind_callback!(rrf_bind, |info| {
             bind_info.set_error("tantivy_rrf_hybrid: bad fts index name");
             return;
         }
-        if !registry_lock().contains_key(&fts_name) {
+        if !db.registry().contains_key(&fts_name) {
             bind_info.set_error(&format!(
                 "tantivy_rrf_hybrid: no persistent index '{fts_name}' is registered"
             ));
@@ -1781,6 +1770,7 @@ quack_rs::table_bind_callback!(rrf_bind, |info| {
 quack_rs::table_init_callback!(rrf_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<RrfBind>::get_from_init(info) else {
@@ -1790,7 +1780,7 @@ quack_rs::table_init_callback!(rrf_init, |info| {
 
         // ── FTS half: reuse the persistent-search path (BM25, no boosts) ──
         let fts_hits = {
-            match registry_lock().get(&bind.fts_name).cloned() {
+            match db.registry().get(&bind.fts_name).cloned() {
                 Some(idx) => {
                     match search::persistent_search_boosted(
                         &idx, &bind.fts_query, bind.limit.max(bind.vec_fetch) as usize, &Vec::new(),
@@ -1926,6 +1916,7 @@ struct PSearchState {
 quack_rs::table_bind_callback!(psearch_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let name = bind_info.get_parameter_value(0).as_str().unwrap_or_default();
         let query = bind_info.get_parameter_value(1).as_str().unwrap_or_default();
 
@@ -1988,7 +1979,7 @@ quack_rs::table_bind_callback!(psearch_bind, |info| {
         }
         // Bind-time existence check: a missing index is a clear, early error
         // (naming the two ways to create one) rather than a surprise at init.
-        let registered = registry_lock().contains_key(&name);
+        let registered = db.registry().contains_key(&name);
         if !registered {
             bind_info.set_error(&format!(
                 "tantivy_search_index: no persistent index '{name}' is registered; \
@@ -2017,6 +2008,7 @@ quack_rs::table_bind_callback!(psearch_bind, |info| {
 quack_rs::table_init_callback!(psearch_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<PSearchBind>::get_from_init(info) else {
@@ -2028,7 +2020,7 @@ quack_rs::table_init_callback!(psearch_init, |info| {
         // search (lock discipline: the registry lock is never held across a
         // query). A concurrent rebuild between bind and init is possible in
         // principle; re-checking here keeps the failure explicit.
-        let idx: Arc<search::PersistentIndex> = match registry_lock().get(&bind.name).cloned() {
+        let idx: Arc<search::PersistentIndex> = match db.registry().get(&bind.name).cloned() {
             Some(i) => i,
             None => {
                 init_info.set_error(&format!(
@@ -2080,7 +2072,7 @@ quack_rs::table_scan_callback!(psearch_scan, |info, output| {
 // Table function: tantivy_list()
 //   → name VARCHAR, path VARCHAR, docs BIGINT, language VARCHAR
 //
-// A snapshot of the process-global registry of persistent indexes: one row
+// A snapshot of the database-local registry of persistent indexes: one row
 // per registered index, sorted by name. The snapshot is taken at init time
 // (the registry lock is held only while copying the fields out), so a
 // concurrent build/load cannot mutate the rows mid-scan.
@@ -2105,9 +2097,11 @@ quack_rs::table_bind_callback!(list_bind, |info| {
 
 quack_rs::table_init_callback!(list_init, |info| {
     unsafe {
-        InitInfo::new(info).set_max_threads(1);
+        let init_info = InitInfo::new(info);
+        init_info.set_max_threads(1);
+        let db = callback_db(init_info.get_extra_info());
         // Snapshot the registry (short lock, plain field copies out).
-        let mut rows: Vec<(String, String, i64, String)> = registry_lock()
+        let mut rows: Vec<(String, String, i64, String)> = db.registry()
             .iter()
             .map(|(name, idx)| {
                 (
@@ -2227,6 +2221,7 @@ struct TermsState {
 quack_rs::table_bind_callback!(terms_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let table = bind_info.get_parameter_value(0).as_str().unwrap_or_default();
         let text_column = match bind_info.get_named_parameter_value("text_column").as_str() {
             Ok(s) if !s.trim().is_empty() => s,
@@ -2245,7 +2240,7 @@ quack_rs::table_bind_callback!(terms_bind, |info| {
         }
 
         let probe = format!("SELECT {text_column}::VARCHAR FROM {table} LIMIT 0");
-        match session() {
+        match session(&db) {
             Ok(sess) => match sess.con.query(&probe) {
                 Ok(_result) => {}
                 Err(e) => {
@@ -2277,6 +2272,7 @@ quack_rs::table_bind_callback!(terms_bind, |info| {
 quack_rs::table_init_callback!(terms_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<TermsBind>::get_from_init(info) else {
@@ -2292,7 +2288,7 @@ quack_rs::table_init_callback!(terms_init, |info| {
 
         let mut texts: Vec<String> = Vec::new();
         {
-            let sess = match session() {
+            let sess = match session(&db) {
                 Ok(s) => s,
                 Err(e) => {
                     init_info.set_error(e.message());
@@ -2495,6 +2491,7 @@ struct SaveState {
 quack_rs::table_bind_callback!(save_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let name = bind_info.get_parameter_value(0).as_str().unwrap_or_default();
         let path = match bind_info.get_named_parameter_value("path").as_str() {
             Ok(s) if !s.trim().is_empty() => s.to_string(),
@@ -2507,7 +2504,7 @@ quack_rs::table_bind_callback!(save_bind, |info| {
             );
             return;
         }
-        let registered = registry_lock().contains_key(&name);
+        let registered = db.registry().contains_key(&name);
         if !registered {
             bind_info.set_error(&format!(
                 "tantivy_save_index: no persistent index '{name}' is registered; \
@@ -2529,6 +2526,7 @@ quack_rs::table_bind_callback!(save_bind, |info| {
 quack_rs::table_init_callback!(save_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<SaveBind>::get_from_init(info) else {
@@ -2539,7 +2537,8 @@ quack_rs::table_init_callback!(save_init, |info| {
             return;
         };
 
-        let idx: Arc<search::PersistentIndex> = match registry_lock().get(&bind.name).cloned() {
+        let _build_guard = CREATE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let idx: Arc<search::PersistentIndex> = match db.registry().get(&bind.name).cloned() {
             Some(i) => i,
             None => {
                 init_info.set_error(&format!(
@@ -2668,10 +2667,10 @@ quack_rs::table_scan_callback!(save_scan, |info, output| {
 //
 // Opens the persistent index stored at `path` (a directory produced by
 // `tantivy_create_index` / `tantivy_save_index` in any process) read-only and
-// registers it under `name` in THIS process's registry. `path` is a NAMED
+// registers it under `name` in this database's registry. `path` is a NAMED
 // parameter (style-consistent with `tantivy_save_index`'s `path := ...`), but
 // it is REQUIRED: omitting it (or passing NULL/empty) is a bind-time error.
-// The registry is process-global, so `name` must not already be registered
+// The registry is database-local, so `name` must not already be registered
 // here (clear error; v0.3 has no drop function — replace an index by
 // rebuilding it under a fresh name or in a fresh process).
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2692,6 +2691,7 @@ struct LoadState {
 quack_rs::table_bind_callback!(load_bind, |info| {
     unsafe {
         let bind_info = BindInfo::new(info);
+        let db = callback_db(bind_info.get_extra_info());
         let name = bind_info.get_parameter_value(0).as_str().unwrap_or_default();
         // `path` is a NAMED parameter (style match with `tantivy_save_index`),
         // so it cannot be read positionally: read it by name. Missing/null/
@@ -2713,11 +2713,11 @@ quack_rs::table_bind_callback!(load_bind, |info| {
             );
             return;
         }
-        let registered = registry_lock().contains_key(&name);
+        let registered = db.registry().contains_key(&name);
         if registered {
             bind_info.set_error(&format!(
-                "tantivy_load_index: index '{name}' is already registered in this process; \
-                 v0.3 has no drop — use a different name (or a fresh process)"
+                "tantivy_load_index: index '{name}' is already registered in this database; \
+                 use a different name or a fresh database"
             ));
             return;
         }
@@ -2741,6 +2741,7 @@ quack_rs::table_bind_callback!(load_bind, |info| {
 quack_rs::table_init_callback!(load_init, |info| {
     unsafe {
         let init_info = InitInfo::new(info);
+        let db = callback_db(init_info.get_extra_info());
         init_info.set_max_threads(1);
 
         let Some(bind) = FfiBindData::<LoadBind>::get_from_init(info) else {
@@ -2757,6 +2758,7 @@ quack_rs::table_init_callback!(load_init, |info| {
             return;
         };
 
+        let _build_guard = CREATE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let idx = match search::open_persistent(&bind.name, std::path::Path::new(&bind.path)) {
             Ok(i) => i,
             Err(e) => {
@@ -2783,14 +2785,17 @@ quack_rs::table_init_callback!(load_init, |info| {
         };
         // Re-check + insert: a concurrent load of the same name must lose
         // with a clear error, never a silent duplicate/overwrite.
-        match registry_lock().insert(out.name.clone(), Arc::new(idx)) {
-            Some(_prev) => {
+        match db.registry().entry(out.name.clone()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Arc::new(idx));
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
                 init_info.set_error(&format!(
-                    "tantivy_load_index: index '{}' was registered concurrently; it now points at the newer load",
+                    "tantivy_load_index: index '{}' was registered concurrently",
                     out.name
                 ));
+                return;
             }
-            None => {}
         }
 
         FfiInitData::<LoadState>::set(info, out);
@@ -3030,7 +3035,8 @@ quack_rs::scalar_callback!(tantivy_version_fn, |_info, input, output| {
 // [HIGHLIGHT]/[/HIGHLIGHT]; the caller renders (and HTML-escapes).
 quack_rs::scalar_callback!(tantivy_snippet_fn, |info, input, output| {
     unsafe {
-        let _fn_info = ScalarFunctionInfo::new(info);
+        let fn_info = ScalarFunctionInfo::new(info);
+        let db = callback_db(fn_info.get_extra_info());
         let name_reader = VectorReader::new(input, 0);
         let query_reader = VectorReader::new(input, 1);
         let text_reader = VectorReader::new(input, 2);
@@ -3068,7 +3074,7 @@ quack_rs::scalar_callback!(tantivy_snippet_fn, |info, input, output| {
                 continue;
             }
             let idx = {
-                let reg = registry_lock();
+                let reg = db.registry();
                 match reg.get(name.trim()) {
                     Some(i) => i.clone(),
                     None => {
@@ -3094,56 +3100,13 @@ quack_rs::scalar_callback!(tantivy_snippet_fn, |info, input, output| {
 // ─────────────────────────────────────────────────────────────────────────────
 
 unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
-    // Bind the dedicated session connection to the FIRST database that loads
-    // this extension, and make a *second, different* database loud (see the
-    // module note). `con.as_raw_database()` is the `duckdb_database` this
-    // registration belongs to; distinct databases yield distinct non-null
-    // pointers, so pointer identity is a sound database identity here.
-    let db = con.as_raw_database() as *mut ();
-    match FIRST_DB.load(Ordering::SeqCst) {
-        null if null.is_null() => {
-            // First loader in this process: open the dedicated connection from
-            // its database and claim the identity slot. A compare-exchange
-            // keeps the slot for whoever wins the race; a loser leaves the
-            // connection it already opened (the single-DB check below still
-            // catches a genuinely different second database).
-            let won = FIRST_DB.compare_exchange(
-                std::ptr::null_mut(),
-                db,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            if won.is_ok() {
-                // We are the first loader: our connection owns the session.
-                let owned = con.open_connection()?;
-                if SESSION.set(Mutex::new(owned)).is_err() {
-                    // Another thread won the SESSION race (it also loaded us
-                    // first); drop our now-redundant handle.
-                }
-            }
-            // If the compare-exchange lost, another thread already claimed
-            // the first-database identity with its own `db`; our `db` here is
-            // either the same database (single-DB case, fine) or a second
-            // database, which the check below would have caught if it had
-            // run after the claim — handle it explicitly for the loser path.
-            else {
-                let first = won.unwrap_err();
-                if db != first && !db.is_null() {
-                    MULTI_DB.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-        first => {
-            // A database already loaded the extension. If this is a *different*
-            // database, we cannot attribute `bm25_search` to the right one (the
-            // C API gives a callback no way back to its database), so flag
-            // multi-database and let every search fail loudly rather than read
-            // the first database's tables.
-            if db != first && !db.is_null() {
-                MULTI_DB.store(true, Ordering::SeqCst);
-            }
-        }
-    }
+    // Keep at most one dedicated SQL connection alive per process. Holding
+    // an owned connection per catalog would pin every database indefinitely.
+    let _guard = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
+    let db = Arc::new(DatabaseState {
+        owns_session: SESSION.get().is_none(),
+        indexes: Mutex::new(HashMap::new()),
+    });
 
     // P1b SQL knobs: SET tantivy_default_language = 'chinese' /
     // SET tantivy_default_top_k = 50 — read at bind time as the fallback for
@@ -3172,6 +3135,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     // keyword and cannot be used as a named-argument name.)
     con.register_table(
         TableFunctionBuilder::new("bm25_search")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
             .named_param("id_column", TypeId::Varchar)
@@ -3193,6 +3157,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     // note above the callbacks).
     con.register_table(
         TableFunctionBuilder::new("tantivy_create_index")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
             .named_param("id_column", TypeId::Varchar)
@@ -3222,6 +3187,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     {
         con.register_table(
             TableFunctionBuilder::new("tantivy_upsert_index")
+                .extra_info(share_db(&db), drop_db)
                 .param(TypeId::Varchar)
                 .param(TypeId::Varchar)
                 .named_param("id_column", TypeId::Varchar)
@@ -3235,6 +3201,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
         )?;
         con.register_table(
             TableFunctionBuilder::new("tantivy_remove_index")
+                .extra_info(share_db(&db), drop_db)
                 .param(TypeId::Varchar)
                 .param(TypeId::Varchar)
                 .named_param("id_column", TypeId::Varchar)
@@ -3250,6 +3217,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     //   → doc_id BIGINT, score DOUBLE  (same tie-break as bm25_search)
     con.register_table(
         TableFunctionBuilder::new("tantivy_search_index")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
             .named_param("top_k", TypeId::BigInt)
@@ -3260,7 +3228,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     )?;
 
     // tantivy_list() → name VARCHAR, path VARCHAR, docs BIGINT, language VARCHAR
-    // (snapshot of the process-global registry of persistent indexes)
+    // (snapshot of the database-local registry of persistent indexes)
     // tantivy_rrf_hybrid(fts_name, fts_query, vec_dir, vec_query_json,
     //                    [rrf_k := 60], [top_k := 10], [vec_fetch := 50])
     //   → doc_id, rrf_score, fts_rank, vec_rank, fts_score, vec_score
@@ -3270,6 +3238,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     #[cfg(not(target_arch = "wasm32"))]
     con.register_table(
         TableFunctionBuilder::new("tantivy_rrf_hybrid")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
@@ -3284,6 +3253,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
 
     con.register_table(
         TableFunctionBuilder::new("tantivy_list")
+            .extra_info(share_db(&db), drop_db)
             .bind(list_bind)
             .init(list_init)
             .scan(list_scan),
@@ -3297,6 +3267,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     //  index uses, report what WOULD be touched, never execute the search)
     con.register_table(
         TableFunctionBuilder::new("tantivy_stats")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
             .bind(stats_bind)
@@ -3308,6 +3279,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     // (copies the index directory; without `path` reports where it lives)
     con.register_table(
         TableFunctionBuilder::new("tantivy_save_index")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .named_param("path", TypeId::Varchar)
             .bind(save_bind)
@@ -3320,6 +3292,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     //  omitting it is a bind-time error; positional `path` no longer binds.)
     con.register_table(
         TableFunctionBuilder::new("tantivy_load_index")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .named_param("path", TypeId::Varchar)
             .bind(load_bind)
@@ -3329,6 +3302,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
 
     con.register_table(
         TableFunctionBuilder::new("supported_languages")
+            .extra_info(share_db(&db), drop_db)
             .bind(langs_bind)
             .init(langs_init)
             .scan(langs_scan),
@@ -3337,6 +3311,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     // tantivy_terms(table, text_column := 'body') → term VARCHAR, df BIGINT
     con.register_table(
         TableFunctionBuilder::new("tantivy_terms")
+            .extra_info(share_db(&db), drop_db)
             .param(TypeId::Varchar)
             .named_param("text_column", TypeId::Varchar)
             .bind(terms_bind)
@@ -3396,6 +3371,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
 
     con.register_scalar(
         ScalarFunctionBuilder::new("tantivy_snippet")
+            .extra_info(share_db(&db), Some(drop_db))
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
@@ -3403,6 +3379,10 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
             .function(tantivy_snippet_fn),
     )?;
 
+    if db.owns_session {
+        SESSION.set(Mutex::new(con.open_connection()?))
+            .map_err(|_| ExtensionError::new("tantivy session already initialized"))?;
+    }
     Ok(())
 }
 

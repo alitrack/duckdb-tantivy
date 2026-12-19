@@ -1176,27 +1176,51 @@ pub fn lang_id(l: &Lang) -> &'static str {
     }
 }
 
-/// Recursively remove everything inside `dir` (the directory itself is kept).
-fn wipe_dir(dir: &Path) -> std::io::Result<()> {
-    if !dir.exists() {
+/// Validate the complete directory before removing any files. Never recurse.
+fn prepare_index_dir(dir: &Path, name: &str) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+    let refuse = || Error::new(ErrorKind::InvalidInput, "refusing to clear an unrelated index directory");
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_dir() => return Err(refuse()),
+        Ok(_) => {}
+    }
+    let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    if entries.is_empty() {
         return Ok(());
     }
-    for entry in std::fs::read_dir(dir)? {
-        let p = entry?.path();
-        if p.is_dir() {
-            std::fs::remove_dir_all(&p)?;
-        } else {
-            std::fs::remove_file(&p)?;
+    for entry in &entries {
+        if !entry.file_type()?.is_file() {
+            return Err(refuse());
         }
+        let filename = entry.file_name();
+        let file = filename.to_str().ok_or_else(refuse)?;
+        if matches!(file, INDEX_META_FILE | "meta.json" | ".managed.json" | ".tantivy-meta.lock" | ".tantivy-writer.lock") {
+            continue;
+        }
+        let (id, ext) = file.split_once('.').ok_or_else(refuse)?;
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !matches!(ext, "store" | "idx" | "pos" | "fast" | "fieldnorm" | "term") {
+            return Err(refuse());
+        }
+    }
+    let meta: serde_json::Value = fs::read(dir.join(INDEX_META_FILE)).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).ok_or_else(refuse)?;
+    if meta["name"].as_str() != Some(name) || !dir.join("meta.json").is_file()
+        || !dir.join(".managed.json").is_file() {
+        return Err(refuse());
+    }
+    for entry in entries {
+        fs::remove_file(entry.path())?;
     }
     Ok(())
 }
-
 /// Create (or REBUILD) the persistent index `name` in `dir`, indexing all of
 /// `docs` with the `lang` analyzer, and return an open handle.
 ///
-/// `dir` is caller-owned: it is created if missing and WIPED if non-empty
-/// (rebuild semantics — like `CREATE OR REPLACE`, never a silent append).
+/// `dir` must be empty, absent, or contain only this index's native files.
 /// A [`INDEX_META_FILE`] sidecar recording name/language is written into `dir`
 /// for provenance (see [`open_persistent`]).
 pub fn create_persistent(
@@ -1263,7 +1287,7 @@ pub fn create_persistent_multifield(
         )));
     }
 
-    wipe_dir(dir).map_err(|e| {
+    prepare_index_dir(dir, name).map_err(|e| {
         SearchError::Internal(format!(
             "cannot prepare index directory '{}': {e}",
             dir.display()
@@ -1441,7 +1465,10 @@ pub fn create_persistent_multifield(
     writer
         .commit()
         .map_err(|e| SearchError::Internal(e.to_string()))?;
-    drop(writer); // release the directory lockfile before reopening read-only
+    // A save can immediately follow this build. Finish background merges
+    // before opening the snapshot so files cannot vanish during the copy.
+    writer.wait_merging_threads()
+        .map_err(|e| SearchError::Internal(e.to_string()))?;
 
     let reader = index
         .reader()
@@ -1763,7 +1790,11 @@ pub fn persistent_search_boosted(
             // so a small limit*2 candidate window would hand the 2.0-weight
             // boost to an arbitrary subset (m9: 100k tie-matching docs, any
             // 6 of them). Collect everything, canonicalize below, then rank.
-            if let Ok(v) = top_hits(searcher, &pq, idx.id_field, collect_limit) {
+            if let Ok(mut v) = top_hits(searcher, &pq, idx.id_field, collect_limit) {
+                // Phrase extraction discards non-CJK terms. Only boost documents
+                // already accepted by the complete parsed query.
+                let allowed: std::collections::HashSet<_> = word_hits.iter().map(|h| h.0).collect();
+                v.retain(|h| allowed.contains(&h.0));
                 phrase_hits = v;
             }
             // On Err (e.g. body field missing positions) the arm stays empty
@@ -1955,7 +1986,10 @@ pub fn update_persistent_multifield(
     writer
         .commit()
         .map_err(|e| SearchError::Internal(e.to_string()))?;
-    drop(writer); // release the directory lockfile before reopening
+    // A save can immediately follow this build. Finish background merges
+    // before opening the snapshot so files cannot vanish during the copy.
+    writer.wait_merging_threads()
+        .map_err(|e| SearchError::Internal(e.to_string()))?;
 
     // Reopen read-only for the fresh searcher snapshot; the provenance
     // sidecar is untouched (same name/language/extra_fields on disk).
