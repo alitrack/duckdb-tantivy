@@ -7,9 +7,8 @@ Extension API (ABI v1.2.0) through
 [quack-rs](https://github.com/tomtom215/quack-rs). No VGI, no Arrow IPC, no
 JSON shims: table functions bind to real tables and stream real columns.
 
-**Current release: v0.4.0** — wasm support; persistent named indexes (v0.3.0)
-(`tantivy_create_index` / `tantivy_search_index` / `tantivy_save_index` /
-`tantivy_load_index` / `tantivy_list`) on top of the v0.2 BM25 surface.
+**Current release v0.6.0** adds optional character n-grams, Chinese phrase
+ranking and database-local index registries. See the [changelog](CHANGELOG.md).
 DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 `duckdb -unsigned`).
 
@@ -18,9 +17,9 @@ DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 | Function | Description |
 |---|---|
 | `bm25_search(table, query, [id_column := ''], [text_column := 'body'], [language := 'english'], [top_k := 100])` | BM25 search over a table → `doc_id BIGINT, score DOUBLE` |
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the process → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0). `writer_*` size the indexing pool (0 = auto: one thread per core, capped at 8, 15 MB each) |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the current database → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0). `writer_*` size the indexing pool (0 = auto: one thread per core, capped at 8, 15 MB each) |
 | `SET tantivy_default_language = 'chinese'` / `SET tantivy_default_top_k = 50` | Session-scope SQL knobs: defaults for the `language` / `top_k` parameters when omitted (explicit args win; `RESET` restores) |
-| `tantivy_search_index(name, query, [top_k := 10])` | BM25 search against a registered persistent index → `doc_id BIGINT, score DOUBLE`. Same query semantics and tie-break as `bm25_search` → identical results (v0.3.0) |
+| `tantivy_search_index(name, query, [top_k := 10])` | BM25 search against a registered persistent index → `doc_id BIGINT, score DOUBLE`. Chinese phrase and optional n-gram matches can change ranking and scores. |
 | `tantivy_rrf_hybrid(fts_name, fts_query, vec_dir, vec_query_json, [rrf_k := 60], [top_k := 10], [vec_fetch := 50])` | **Hybrid search**: Reciprocal Rank Fusion of BM25 with a turbovec IVF index (`vec_dir` = `turboquant_build_ivf` output dir; loads its `index.tv` via the same crates.io turbovec crate duckdb_turbovec uses — no format glue). Both sides index the SAME ids. → `doc_id, rrf_score, fts_rank, vec_rank, fts_score, vec_score` (full explainability). Dual-hit docs outrank one-sided champions. **Benchmark** (90,050 docs, 64-dim, 10 topics x 5 planted): recall@10 — FTS-only 0.50, vec-only 1.00, **hybrid 1.00**; on paraphrase queries where FTS scores zero (0/10 topics), the vector side rescues 10/10 — the hybrid value proposition, ~7 ms/query amortized. |
 | `tantivy_stats(name, query)` | **Pre-execution cost estimate** for `tantivy_search_index` (duckdb-dryrun style): tokenize the query with the index's own chain, read per-segment term doc-frequencies, and report what a search WOULD touch — `num_docs, segments, query_terms, estimated_postings_bytes, total_index_bytes, estimated_max_candidates, confidence, notes`. Never decodes postings, never scores. Absent terms report 0 bytes with `confidence = high` (AND short-circuits); postings bytes are a doc_freq × 8 approximation flagged in `notes` with `confidence = medium` (tantivy 0.24 exposes no per-term byte size). ~2 ms on a 20k-doc index. |
 | `tantivy_list()` | The registered persistent indexes → `name, path, docs, language` (v0.3.0) |
@@ -90,7 +89,7 @@ analyzer), so for CJK it surfaces whole contiguous Han runs as surface terms —
 use `bm25_search`/`tokenize` with `language := 'chinese'` when you need
 word-level Chinese terms.
 
-### Query semantics: a whitespace-free Chinese question is segmented, not phrased (v0.4.1)
+### Word matching for Chinese queries (since v0.4.1)
 
 tantivy's `QueryParser` splits a query on **whitespace**, then runs each word
 through the field's tokenizer. A Chinese question has no spaces, so the whole
@@ -135,19 +134,38 @@ To rebuild and re-verify the whole chain from scratch (offline, rebuild + stamp 
 bash scripts/run_chinese_e2e.sh
 ```
 
-## Persistent named indexes (v0.3.0)
+## Persistent named indexes
 
-The v0.2 surface is *ephemeral*: every `bm25_search` call rebuilds a RAM index
-from the table, searches once, and throws the index away. v0.3.0 adds **named
-persistent indexes** — built once from a table, stored on disk in a directory
-(mmap-backed, no background server), and searched any number of times, with
-results **bit-identical** to `bm25_search` over the same rows.
+`bm25_search` builds a temporary RAM index on each call. A named native
+index stores a snapshot on disk and can serve repeated searches.
+
+### Chinese retrieval in v0.6.0
+
+```sql
+CREATE TABLE zh_demo AS SELECT 1 AS id, '苹果手机' AS body;
+SELECT * FROM tantivy_create_index('zh_demo', 'zh_demo', id_column := 'id',
+  text_column := 'body', language := 'chinese', ngram_min := 2, ngram_max := 3);
+SELECT doc_id FROM tantivy_search_index('zh_demo', '果手'); -- 1
+```
+
+Character n-grams can recover substrings across word boundaries. They add
+indexing and storage costs. Both bounds default to zero (disabled). To enable
+them, set `1 <= ngram_min <= ngram_max <= 5` when building the index.
+Existing v0.4.3 indexes load without n-grams. Rebuild to add the field.
+
+For Chinese indexes, 2–10 CJK pieces trigger a body phrase query with slop 1.
+Only word matches qualify for a phrase boost. N-grams can add candidates.
+When either extra query returns hits, reciprocal rank fusion sums
+`weight / (60 + rank)` using one-based ranks, with weights 1 for words,
+2 for phrases and 1 for n-grams. Otherwise scores retain their BM25 scale.
+Use unique, stable document IDs. Revisit any fixed score thresholds on upgrade.
+
 
 ### Functions
 
 | Function | Returns |
 |---|---|
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_upsert_index(name, delta_table, [id_column := ''], [text_column := 'body'], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_remove_index(name, ids_table, [id_column := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_search_index(name, query, [top_k := 10], [boosts := ''])` with `boosts := 'title:2.0'` | per-query field boosts (V3) |
@@ -167,10 +185,10 @@ results **bit-identical** to `bm25_search` over the same rows.
   thread. Impossible combinations are reported as errors, never silently clamped:
   `writer_threads := 8` needs `writer_heap_mb >= 120`.
 
-- `tantivy_create_index` builds (or **rebuilds** — the index directory is
-  wiped first, `CREATE OR REPLACE` semantics, never a silent append) the
-  on-disk index `name` from the table's current rows and registers it in the
-  process-global registry. Default location: `$TANTIVY_INDEX_DIR/<name>`,
+- `tantivy_create_index` registers a snapshot in the current database.
+  Use a dedicated directory. Rebuilding clears the previous files after
+  checking directory contents and index ownership. Back up the index first.
+  Default location: `$TANTIVY_INDEX_DIR/<name>`,
   else `.tantivy_index/<name>` in the working directory.
 - `tantivy_upsert_index` and `tantivy_remove_index` are the incremental
   write path — the "half-live" updates for an existing persistent index, so
@@ -191,11 +209,8 @@ results **bit-identical** to `bm25_search` over the same rows.
     reopen from, so these are not registered there (same treatment as
     `tantivy_rrf_hybrid`).
 
-- `tantivy_search_index` runs a BM25 query against a registered index: the
-  same query pipeline (NFC, metacharacter sanitization, conjunctive/AND
-  matching, score-desc/doc-id-asc tie-break at the cutoff) as `bm25_search`,
-  so both return **bit-identical** `(doc_id, score)` rows for the same corpus
-  and parameters. Search touches no table.
+- `tantivy_search_index` searches the snapshot without reading the source
+  table. Ties are ordered by ascending document ID.
 - `tantivy_save_index` copies the index directory to `path` — a full,
   loadable copy including the provenance sidecar — or, with no `path`, simply
   reports where the index lives. An existing, non-empty destination is
@@ -204,7 +219,7 @@ results **bit-identical** to `bm25_search` over the same rows.
   process) read-only and registers it under `name`. `path` is a named
   parameter (style-matched to `save`) but **required**: omitting it is a
   bind-time error.
-- `tantivy_list` snapshots the process's registry, one row per registered
+- `tantivy_list` snapshots the database's registry, one row per registered
   index, sorted by name.
 
 ### Example: build → search → save → load in a fresh process
@@ -253,43 +268,26 @@ SELECT * FROM tantivy_search_index('zh2', '苹果 股票');  -- identical rows
   per-query table scan or rebuild), when you need reproducible results across
   processes/machines (`save` → `load`), or when per-call rebuilds would hurt.
   Trade-off: an index is a *snapshot* — it does not see table changes made
-  after the build; refresh it by rebuilding (v0.3.0 has no incremental
-  update).
+  after the build. Use upsert, removal or a rebuild to refresh it.
 
-### Semantics and guarantees
+### Database scope and persistence
 
-- **Same ranking as `bm25_search`.** The e2e harness diffs persistent vs
-  ephemeral results across fresh processes (english and chinese) and enforces
-  bit-identity on every run.
-- **The index is immutable.** There is no incremental update and no `drop`
-  in v0.3.0: replace an index by rebuilding it under a fresh name, or in a
-  fresh process.
-- **The registry is process-global.** Registered indexes live for the life of
-  the DuckDB process, in a process-wide registry (like duckdb-vss's). Loading
-  a name that is already registered is a clear error.
-- **Provenance.** Every index directory carries a `__tantivy_meta.json`
-  sidecar (name + language); `tantivy_load_index` refuses directories without
-  it (foreign or corrupt index → clear error, never a guess).
-
-### Known limitations (v0.3.0)
-
-- **The registry is process-global and has no drop.** Indexes registered in a
-  DuckDB process stay registered until the process exits; there is no
-  `tantivy_drop_index`. To replace an index, rebuild it under a different
-  name (or in a fresh process); on-disk directories outlive the process and
-  can be moved, backed up, or deleted by hand.
-- **`path` on `tantivy_create_index` takes ownership of that directory**
-  (wiped on every rebuild) — never point it at a directory whose contents
-  you need.
+- Connections to one DuckDB database instance share its registry. A second
+  database in the same process has a separate registry and can load saved
+  indexes under its own names. Only the first registered database in the
+  process can read source tables through the dedicated connection. Use a
+  separate process to build indexes from another database.
+- Registry isolation does not isolate filesystem paths. Give each database
+  a distinct index directory. There is no `tantivy_drop_index` function.
+  Use a fresh name for a second load. Files persist across restarts.
 - **Same corpus rules as `bm25_search`:** `id_column` must be castable to
   `BIGINT`; temporary tables and uncommitted transactions are not visible to
   the corpus read (session-connection limitation, see *Known limitations*
   below); 1,000,000-row + proportional text-bytes pre-flight cap; 16 MiB per
   text value.
-- **No incremental updates** — changes to the source table after the build
-  are not reflected; rebuild the index.
 
-### Performance (synthetic corpus, measured)
+
+### Historical performance on a synthetic corpus (before v0.6.0)
 
 Fresh-process, release-build measurements on a 100k-row synthetic corpus
 (`scripts/run_persistent_e2e.sh` step 6; in-suite smoke test
@@ -300,11 +298,9 @@ Fresh-process, release-build measurements on a 100k-row synthetic corpus
 - **Search: tens of ms per query** — two searches (top_k 100 / 1000) totaled
   ≈ 46 ms in our run, including the SQL round-trip; no table access, no
   rebuild.
-- **Cross-process bit-identical:** after `save` → fresh-process `load`,
-  persistent results diff empty against both the pre-save index and an
-  ephemeral `bm25_search` with identical parameters — six CSV diffs (english
-  + chinese) in the standard cross-process step, plus six more on the 100k-row
-  Chinese acceptance corpus.
+- The persistence test compares results before and after reload. It checks
+  BM25 parity when the extra queries are inactive and verifies fused scores
+  separately for the Chinese phrase case.
 
 These are order-of-magnitude smoke numbers on synthetic corpora, not a
 benchmark; the test suite asserts generous bounds, not thresholds.
@@ -345,12 +341,8 @@ bash scripts/run_persistent_e2e.sh
 - **Auto row ids** (`id_column := ''`) are 0-based sequence numbers over the
   indexed rows *in table scan order* — they are not stable across table
   mutations or filters. Pass a real `id_column` when you need stable ids.
-- **Query semantics are conjunctive (AND)**: every word in the query must
-  match (tantivy `set_conjunction_by_default`). A misspelled word or a word
-  absent from the corpus yields *zero* results for the whole query. For
-  typo tolerance this is why the companion macro layer (duckdb-vss
-  `test/tantivy_typo.sql`) fuses the original and corrected queries with
-  two-arm RRF instead of merging them into one search.
+- The word query uses AND by default, with the Chinese segmentation rules
+  described above. Optional n-grams can add substring matches.
 - **Query text is escaped before parsing.** The query string is fed through
   `sanitize_query`, which backslash-escapes the tantivy query-parser
   metacharacters (`\ : ( ) + - ! = > < ~ * "`), so `bm25_search('docs',
@@ -359,13 +351,8 @@ bash scripts/run_persistent_e2e.sh
   therefore not available by design.
 - `id_column` must be castable to `BIGINT`; non-integer id columns are not
   supported.
-- **Persistent indexes are process-scoped with no drop (v0.3.0).** The registry
-  is process-global: indexes registered in a DuckDB process stay registered
-  until the process exits, and there is no `tantivy_drop_index` — to replace
-  an index, rebuild it under a different name or in a fresh process. On-disk
-  directories outlive the process; `tantivy_load_index` re-registers them. A
-  `tantivy_create_index` with an explicit `path` takes ownership of that
-  directory (wipes it on rebuild) — never point it at a directory you need.
+- See [database scope and persistence](#database-scope-and-persistence)
+  for multi-database and directory restrictions.
 - The in-repo CI/release workflows build for `linux_amd64`, `osx_arm64`,
   `osx_amd64`, and `windows_amd64` (one native build per platform runner).
   Artifacts are **unsigned** (load with `duckdb -unsigned`); code-signing and
@@ -408,7 +395,7 @@ cargo build --release --lib
 ./target/release/append_metadata \
   target/release/libtantivy.dylib \
   target/release/tantivy.duckdb_extension \
-  --abi-type C_STRUCT --extension-version v0.1.0 \
+  --abi-type C_STRUCT --extension-version v0.6.0 \
   --duckdb-version v1.2.0 --platform osx_arm64
 ```
 
