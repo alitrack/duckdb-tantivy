@@ -1201,8 +1201,19 @@ fn prepare_index_dir(dir: &Path, name: &str) -> std::io::Result<()> {
             continue;
         }
         let (id, ext) = file.split_once('.').ok_or_else(refuse)?;
+        // Delete-bitmap files are `{segment_id}.{gen}.del`: split_once on the
+        // FIRST dot hands the whole remainder ("{gen}.del") to `ext`, which
+        // the whitelist never matched — so an upserted index directory (which
+        // always holds tombstones) was misjudged as unrelated and `create`
+        // refused to clear it. Collapse the `.del` family onto a single
+        // "del" entry; the 32-hex segment-id check still applies. `gen` is
+        // numeric in real tantivy output, but we deliberately accept any
+        // suffix here — the id check plus the sidecar checks below carry the
+        // guard's actual safety weight.
+        let ext = ext.strip_suffix(".del").map(|_| "del").unwrap_or(ext);
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
-            || !matches!(ext, "store" | "idx" | "pos" | "fast" | "fieldnorm" | "term") {
+            || !matches!(ext, "store" | "idx" | "pos" | "fast" | "fieldnorm" | "term" | "del")
+        {
             return Err(refuse());
         }
     }
@@ -2300,6 +2311,63 @@ mod tests {
             tokenize_default("caf\u{00E9}"),
             tokenize_default("caf\u{0065}\u{0301}")
         );
+    }
+
+    #[test]
+    fn prepare_index_dir_accepts_delete_bitmaps() {
+        use std::fs;
+        fn scratch(tag: &str) -> std::path::PathBuf {
+            let n = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            std::env::temp_dir().join(format!("tantivy-guard-{tag}-{n}"))
+        }
+        fn populate(dir: &std::path::Path) {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(INDEX_META_FILE), r#"{"name":"t","language":"chinese"}"#).unwrap();
+            fs::write(dir.join("meta.json"), "{}").unwrap();
+            fs::write(dir.join(".managed.json"), "{}").unwrap();
+            for f in [".tantivy-meta.lock", ".tantivy-writer.lock"] {
+                fs::write(dir.join(f), b"").unwrap();
+            }
+            fs::write(dir.join("1d6d4d21c2d04e1e905f4a67e84c8452.store"), b"").unwrap();
+            fs::write(dir.join("1d6d4d21c2d04e1e905f4a67e84c8452.idx"), b"").unwrap();
+        }
+
+        // Post-upsert directory: tombstones `{segment_id}.{gen}.del` plus the
+        // usual segment files — must be recognized and fully cleared.
+        let ok = scratch("ok");
+        populate(&ok);
+        fs::write(ok.join("74a9a087755a463c9fb0e252d9244423.40.del"), b"").unwrap();
+        fs::write(ok.join("0032dff92d7a4ac2880ec98b61b41695.7.del"), b"").unwrap();
+        // Precondition: the tombstones really exist before we claim the guard
+        // accepts them (guards the test against a populate bug).
+        assert!(ok.join("74a9a087755a463c9fb0e252d9244423.40.del").is_file());
+        assert!(ok.join("0032dff92d7a4ac2880ec98b61b41695.7.del").is_file());
+        prepare_index_dir(&ok, "t").expect("tombstone dir should be cleared");
+        assert!(
+            fs::read_dir(&ok).unwrap().next().is_none(),
+            "all files removed"
+        );
+        fs::remove_dir_all(&ok).ok();
+
+        // `gen` must be numeric-ish garbage-safe only via the .del family:
+        // a `.delx` file is still unrelated and must refuse.
+        let bad_ext = scratch("badext");
+        populate(&bad_ext);
+        fs::write(bad_ext.join("74a9a087755a463c9fb0e252d9244423.40.delx"), b"").unwrap();
+        let err = prepare_index_dir(&bad_ext, "t").unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+        fs::remove_dir_all(&bad_ext).ok();
+
+        // A `.del` file whose id is not a 32-hex segment id must refuse.
+        let bad_id = scratch("badid");
+        populate(&bad_id);
+        fs::write(bad_id.join("notasegmentid.1.del"), b"").unwrap();
+        let err = prepare_index_dir(&bad_id, "t").unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+        fs::remove_dir_all(&bad_id).ok();
     }
 
     #[test]
