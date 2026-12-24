@@ -578,6 +578,7 @@ struct CreateBind {
     extra_fields: Vec<String>,
     /// Optional character n-gram field range (`None` = disabled).
     ngram: Option<(usize, usize)>,
+    store_body: bool,
     /// Indexing pool sizing for the bulk write (see `search::WriterBudget`).
     budget: search::WriterBudget,
 }
@@ -756,6 +757,7 @@ quack_rs::table_bind_callback!(create_bind, |info| {
                 path,
                 extra_fields,
                 ngram,
+                store_body: bind_info.get_named_parameter_value("store_body").as_bool().unwrap_or(false),
                 budget,
             },
         );
@@ -1029,7 +1031,7 @@ quack_rs::table_init_callback!(create_init, |info| {
         // not interleave wipe/write in the index directory.
         let _build_guard =
             CREATE_INDEX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let idx = match search::create_persistent_multifield(
+        let idx = match search::create_with_storage(
             &bind.name,
             &dir,
             &bind.language,
@@ -1037,6 +1039,7 @@ quack_rs::table_init_callback!(create_init, |info| {
             &bind.extra_fields,
             bind.budget,
             bind.ngram,
+            bind.store_body,
         ) {
             Ok(i) => i,
             Err(e) => {
@@ -1906,6 +1909,7 @@ struct PSearchBind {
     limit: i64,
     /// V3 field boosts parsed at bind: (field_name, factor).
     boosts: Vec<(String, f32)>,
+    exact: bool,
 }
 
 struct PSearchState {
@@ -1938,6 +1942,19 @@ quack_rs::table_bind_callback!(psearch_bind, |info| {
                 .unwrap_or(10),
         };
 
+        let mode = bind_info.get_named_parameter_value("mode").as_str().unwrap_or_default();
+        let exact = match mode.as_str() {
+            "" | "default" => false,
+            "exact" => true,
+            _ => {
+                bind_info.set_error("mode must be default or exact");
+                return;
+            }
+        };
+        if exact && !bind_info.get_named_parameter_value("boosts").as_str().unwrap_or_default().is_empty() {
+            bind_info.set_error("exact mode does not accept boosts");
+            return;
+        }
         // V3 field boosts: boosts := 'title:2.0, abstract:1.5' — applied to
         // the extra fields the index actually has.
         let boosts: Vec<(String, f32)> = match bind_info
@@ -2000,6 +2017,7 @@ quack_rs::table_bind_callback!(psearch_bind, |info| {
                 query,
                 limit,
                 boosts,
+                exact,
             },
         );
     }
@@ -2032,7 +2050,12 @@ quack_rs::table_init_callback!(psearch_init, |info| {
             }
         };
 
-        let hits = match search::persistent_search_boosted(&idx, &bind.query, bind.limit as usize, &bind.boosts) {
+        let result = if bind.exact {
+            search::literal(&idx, &bind.query, bind.limit as usize)
+        } else {
+            search::persistent_search_boosted(&idx, &bind.query, bind.limit as usize, &bind.boosts)
+        };
+        let hits = match result {
             Ok(h) => h,
             Err(e) => {
                 init_info.set_error(&format!("tantivy_search_index: {e}"));
@@ -3169,6 +3192,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
             .named_param("writer_threads", TypeId::BigInt)
             .named_param("ngram_min", TypeId::BigInt)
             .named_param("ngram_max", TypeId::BigInt)
+            .named_param("store_body", TypeId::Boolean)
             .bind(create_bind)
             .init(create_init)
             .scan(create_scan),
@@ -3222,6 +3246,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
             .param(TypeId::Varchar)
             .named_param("top_k", TypeId::BigInt)
             .named_param("boosts", TypeId::Varchar)
+            .named_param("mode", TypeId::Varchar)
             .bind(psearch_bind)
             .init(psearch_init)
             .scan(psearch_scan),

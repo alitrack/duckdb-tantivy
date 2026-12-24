@@ -29,6 +29,10 @@
 //! index and a fresh ephemeral search over the same corpus return identical
 //! `(doc_id, score)` rows (the v0.3 cross-check guarantee).
 
+#[path = "retrieval.rs"]
+mod retrieval;
+pub use retrieval::literal;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -1257,6 +1261,17 @@ pub fn create_persistent_multifield(
     budget: WriterBudget,
     ngram: Option<(usize, usize)>,
 ) -> Result<PersistentIndex> {
+    create_with_storage(name, dir, lang, docs, extra_fields, budget, ngram, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_with_storage(
+    name: &str, dir: &Path, lang: &str, docs: &[Document], extra_fields: &[String],
+    budget: WriterBudget, ngram: Option<(usize, usize)>, store_body: bool,
+) -> Result<PersistentIndex> {
+    if store_body && matches!(ngram, None | Some((0, 0))) {
+        return Err(SearchError::BadQuery("store_body requires ngrams".into()));
+    }
     let ngram = match ngram {
         Some((min, max)) if min >= 1 && max >= min && max <= 5 => Some((min, max)),
         Some((0, 0)) | None => None,
@@ -1318,14 +1333,15 @@ pub fn create_persistent_multifield(
     let mut sb = Schema::builder();
     let id_field = sb.add_i64_field(
         "id",
-        STORED | INDEXED,
+        STORED | INDEXED | tantivy::schema::FAST,
     );
     let text_opts = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_tokenizer(ANALYZER)
             .set_index_option(IndexRecordOption::WithFreqsAndPositions),
     );
-    let body_field = sb.add_text_field("body", text_opts.clone());
+    let body_opts = if store_body { text_opts.clone().set_stored() } else { text_opts.clone() };
+    let body_field = sb.add_text_field("body", body_opts);
     // Optional character n-gram field: same text, different tokenizer, so a
     // CJK substring / identifier that is not a jieba word is still indexed.
     let ngram_name = ngram.map(|(min, max)| ngram_tokenizer_name(min, max));
@@ -1681,6 +1697,9 @@ fn top_hits(
     id_field: Field,
     limit: usize,
 ) -> Result<Vec<(i64, f64)>> {
+    if searcher.index().schema().get_field_entry(id_field).is_fast() {
+        return retrieval::scored(searcher, parsed, None);
+    }
     let top = searcher
         .search(parsed, &TopDocs::with_limit(limit))
         .map_err(|e| SearchError::Internal(e.to_string()))?;
@@ -1745,7 +1764,18 @@ pub fn persistent_search_boosted(
     // Keep the FULL match set before the cutoff (same contract as bm25_search:
     // TopDocs makes no stability promise for equal scores at the limit).
     let collect_limit = limit.max(1).max(idx.num_docs);
-    let mut word_hits = top_hits(searcher, parsed.as_ref(), idx.id_field, collect_limit)?;
+    let pieces = if matches!(resolve_language(&idx.language), Ok(Lang::Chinese)) {
+        phrase_pieces(query)
+    } else {
+        Vec::new()
+    };
+    let can_fuse = idx.ngram_field.is_some() || (2..=10).contains(&pieces.len());
+    let fast = searcher.index().schema().get_field_entry(idx.id_field).is_fast();
+    let mut word_hits = if fast && !can_fuse {
+        retrieval::scored(searcher, parsed.as_ref(), Some(limit))?
+    } else {
+        top_hits(searcher, parsed.as_ref(), idx.id_field, collect_limit)?
+    };
 
     // Optional n-gram arm: character-level recall for CJK substrings and
     // identifiers that jieba's word index cannot see. Fused with the word arm
@@ -1784,34 +1814,31 @@ pub fn persistent_search_boosted(
     // more than 10 pieces never activate the arm (guards against constructing
     // a giant phrase over a very long query).
     let mut phrase_hits: Vec<(i64, f64)> = Vec::new();
-    if matches!(resolve_language(&idx.language), Ok(Lang::Chinese)) {
-        let pieces = phrase_pieces(query);
-        if (2..=10).contains(&pieces.len()) {
-            let terms: Vec<tantivy::Term> = pieces
-                .iter()
-                .map(|t| Term::from_field_text(idx.body_field, t))
-                .collect();
-            // tantivy 0.24.2 `PhraseQuery::new(Vec<Term>) -> PhraseQuery` (not
-            // a `Result`); it asserts terms.len() >= 2 and a single field,
-            // both guaranteed here. `set_slop(1)` allows a one-position gap.
-            let mut pq = PhraseQuery::new(terms);
-            pq.set_slop(1);
-            // collect_limit (the FULL match set, same contract as the word
-            // arm): TopDocs over score ties samples in arbitrary heap order,
-            // so a small limit*2 candidate window would hand the 2.0-weight
-            // boost to an arbitrary subset (m9: 100k tie-matching docs, any
-            // 6 of them). Collect everything, canonicalize below, then rank.
-            if let Ok(mut v) = top_hits(searcher, &pq, idx.id_field, collect_limit) {
-                // Phrase extraction discards non-CJK terms. Only boost documents
-                // already accepted by the complete parsed query.
-                let allowed: std::collections::HashSet<_> = word_hits.iter().map(|h| h.0).collect();
-                v.retain(|h| allowed.contains(&h.0));
-                phrase_hits = v;
-            }
-            // On Err (e.g. body field missing positions) the arm stays empty
-            // and the remaining arms still fuse — this arm never surfaces an
-            // error to the caller.
+    if (2..=10).contains(&pieces.len()) {
+        let terms: Vec<tantivy::Term> = pieces
+            .iter()
+            .map(|t| Term::from_field_text(idx.body_field, t))
+            .collect();
+        // tantivy 0.24.2 `PhraseQuery::new(Vec<Term>) -> PhraseQuery` (not
+        // a `Result`); it asserts terms.len() >= 2 and a single field,
+        // both guaranteed here. `set_slop(1)` allows a one-position gap.
+        let mut pq = PhraseQuery::new(terms);
+        pq.set_slop(1);
+        // collect_limit (the FULL match set, same contract as the word
+        // arm): TopDocs over score ties samples in arbitrary heap order,
+        // so a small limit*2 candidate window would hand the 2.0-weight
+        // boost to an arbitrary subset (m9: 100k tie-matching docs, any
+        // 6 of them). Collect everything, canonicalize below, then rank.
+        if let Ok(mut v) = top_hits(searcher, &pq, idx.id_field, collect_limit) {
+            // Phrase extraction discards non-CJK terms. Only boost documents
+            // already accepted by the complete parsed query.
+            let allowed: std::collections::HashSet<_> = word_hits.iter().map(|h| h.0).collect();
+            v.retain(|h| allowed.contains(&h.0));
+            phrase_hits = v;
         }
+        // On Err (e.g. body field missing positions) the arm stays empty
+        // and the remaining arms still fuse — this arm never surfaces an
+        // error to the caller.
     }
 
     // Canonical per-arm ordering BEFORE fusion: tantivy's TopDocs breaks score

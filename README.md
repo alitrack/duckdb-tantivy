@@ -17,9 +17,9 @@ DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 | Function | Description |
 |---|---|
 | `bm25_search(table, query, [id_column := ''], [text_column := 'body'], [language := 'english'], [top_k := 100])` | BM25 search over a table → `doc_id BIGINT, score DOUBLE` |
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the current database → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0). `writer_*` size the indexing pool (0 = auto: one thread per core, capped at 8, 15 MB each) |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [store_body := false], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the current database → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0). `writer_*` size the indexing pool (0 = auto: one thread per core, capped at 8, 15 MB each) |
 | `SET tantivy_default_language = 'chinese'` / `SET tantivy_default_top_k = 50` | Session-scope SQL knobs: defaults for the `language` / `top_k` parameters when omitted (explicit args win; `RESET` restores) |
-| `tantivy_search_index(name, query, [top_k := 10])` | BM25 search against a registered persistent index → `doc_id BIGINT, score DOUBLE`. Chinese phrase and optional n-gram matches can change ranking and scores. |
+| `tantivy_search_index(name, query, [top_k := 10], [mode := 'default'])` | BM25 search against a registered persistent index → `doc_id BIGINT, score DOUBLE`. Chinese phrase and optional n-gram matches can change ranking and scores. |
 | `tantivy_rrf_hybrid(fts_name, fts_query, vec_dir, vec_query_json, [rrf_k := 60], [top_k := 10], [vec_fetch := 50])` | **Hybrid search**: Reciprocal Rank Fusion of BM25 with a turbovec IVF index (`vec_dir` = `turboquant_build_ivf` output dir; loads its `index.tv` via the same crates.io turbovec crate duckdb_turbovec uses — no format glue). Both sides index the SAME ids. → `doc_id, rrf_score, fts_rank, vec_rank, fts_score, vec_score` (full explainability). Dual-hit docs outrank one-sided champions. **Benchmark** (90,050 docs, 64-dim, 10 topics x 5 planted): recall@10 — FTS-only 0.50, vec-only 1.00, **hybrid 1.00**; on paraphrase queries where FTS scores zero (0/10 topics), the vector side rescues 10/10 — the hybrid value proposition, ~7 ms/query amortized. |
 | `tantivy_stats(name, query)` | **Pre-execution cost estimate** for `tantivy_search_index` (duckdb-dryrun style): tokenize the query with the index's own chain, read per-segment term doc-frequencies, and report what a search WOULD touch — `num_docs, segments, query_terms, estimated_postings_bytes, total_index_bytes, estimated_max_candidates, confidence, notes`. Never decodes postings, never scores. Absent terms report 0 bytes with `confidence = high` (AND short-circuits); postings bytes are a doc_freq × 8 approximation flagged in `notes` with `confidence = medium` (tantivy 0.24 exposes no per-term byte size). ~2 ms on a 20k-doc index. |
 | `tantivy_list()` | The registered persistent indexes → `name, path, docs, language` (v0.3.0) |
@@ -153,6 +153,29 @@ indexing and storage costs. Both bounds default to zero (disabled). To enable
 them, set `1 <= ngram_min <= ngram_max <= 5` when building the index.
 Existing v0.4.3 indexes load without n-grams. Rebuild to add the field.
 
+### Literal search (native persistent indexes)
+
+```sql
+SELECT * FROM tantivy_create_index('literal_zh', 'zh_demo', id_column := 'id',
+  text_column := 'body', language := 'chinese', ngram_min := 2, ngram_max := 3,
+  store_body := true);
+SELECT * FROM tantivy_search_index('literal_zh', '果手', mode := 'exact', top_k := 10);
+```
+
+`store_body` requires n-grams. It keeps a recoverable copy of the NFC-normalized
+primary text in the index. Allow for extra disk space and protect the directory
+and its backups like the source data. Rebuild to opt in. Existing indexes still
+support default ranked search. New indexes also store a fast ID column for
+stable Top K selection. Fusion retains full rankings.
+
+`exact` matches case-sensitive NFC substrings including whitespace and punctuation
+in the primary body only. It rejects empty queries and field boosts. Results have
+score 1 and ascending signed document IDs. Shorter queries than the minimum gram
+scan live entries. Longer queries use necessary grams and check the stored text
+before accepting a hit. No fixed candidate window limits recall.
+
+### Ranked search
+
 For Chinese indexes, 2–10 CJK pieces trigger a body phrase query with slop 1.
 Only word matches qualify for a phrase boost. N-grams can add candidates.
 When either extra query returns hits, reciprocal rank fusion sums
@@ -165,11 +188,11 @@ Use unique, stable document IDs. Revisit any fixed score thresholds on upgrade.
 
 | Function | Returns |
 |---|---|
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [store_body := false], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_upsert_index(name, delta_table, [id_column := ''], [text_column := 'body'], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_remove_index(name, ids_table, [id_column := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_search_index(name, query, [top_k := 10], [boosts := ''])` with `boosts := 'title:2.0'` | per-query field boosts (V3) |
-| `tantivy_search_index(name, query, [top_k := 10])` | `doc_id BIGINT, score DOUBLE` |
+| `tantivy_search_index(name, query, [top_k := 10], [mode := 'default'])` | `doc_id BIGINT, score DOUBLE` |
 | `tantivy_stats(name, query)` | `num_docs, segments, query_terms, estimated_postings_bytes, total_index_bytes, estimated_max_candidates, confidence, notes` |
 | `tantivy_save_index(name, [path := ''])` | `name, path, docs` |
 | `tantivy_load_index(name, path := '...')` | `name, path, docs, language` |

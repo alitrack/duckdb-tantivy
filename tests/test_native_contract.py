@@ -129,3 +129,61 @@ def test_foreign_files_survive_rebuild(db):
     with pytest.raises(duckdb.Error, match="refus"):
         build(con, "mixed", path)
     assert before == {p.name: p.read_bytes() for p in path.iterdir()}
+
+
+def test_exact(db, tmp_path):
+    con, _, _ = db
+    run = con.execute
+    run("create table literal_docs as select i id, '会话路中断话路由' body from range(150) t(i)")
+    run("insert into literal_docs values (-7,'会话路由'),(999,'会话路由'),(255,'Café A_b%😀')")
+    opts = "id_column:='id', language:='chinese', path:=?"
+    run(f"select * from tantivy_create_index('plain','literal_docs',{opts})", [str(tmp_path/'plain')])
+    path = str(tmp_path/'literal')
+    run(f"select * from tantivy_create_index('lit','literal_docs',{opts},store_body:=true,ngram_min:=2,ngram_max:=3)", [path])
+
+    def exact(q, k=10, name='lit'):
+        return run("select * from tantivy_search_index(?,?,mode:='exact',top_k:=?)", [name,q,k]).fetchall()
+
+    assert exact('会话路由') == [(-7,1.), (999,1.)]
+    assert exact('会话路由', 1) == [(-7,1.)]
+    assert exact('会话', 3) == [(-7,1.), (0,1.), (1,1.)]
+    assert exact('😀') == exact('Cafe\u0301 A_b%') == exact(' ') == [(255,1.)]
+    assert not exact('a_b%') and not exact('根本不存在')
+    assert not exact('会话路由' * 25000)
+    with pytest.raises(duckdb.Error, match='store_body'):
+        exact('abc', name='plain')
+    run(f"select * from tantivy_create_index('grams','literal_docs',{opts},ngram_min:=2,ngram_max:=3)", [str(tmp_path/'grams')])
+    with pytest.raises(duckdb.Error, match='store_body'):
+        exact('会话', name='grams')
+    with pytest.raises(duckdb.Error, match='empty'):
+        exact('')
+    with pytest.raises(duckdb.Error, match='mode'):
+        run("select * from tantivy_search_index('lit','x',mode:='oops')")
+    run("create table delta as select -7 id, '替换正文' body")
+    run("select * from tantivy_upsert_index('lit','delta',id_column:='id')")
+    assert exact('替换') == [(-7,1.)]
+    assert exact('会话路由') == [(999,1.)]
+    run('create table gone as select 999 id')
+    run("select * from tantivy_remove_index('lit','gone',id_column:='id')")
+    run("select * from tantivy_load_index('reloaded',path:=?)", [path])
+    assert not exact('会话路由',name='reloaded')
+    assert exact('替换', name='reloaded') == [(-7,1.)]
+    with pytest.raises(duckdb.Error, match='boosts'):
+        run("select * from tantivy_search_index('lit','x',mode:='exact',boosts:='body:2')")
+    with pytest.raises(duckdb.Error, match='ngram'):
+        run(f"select * from tantivy_create_index('bad','literal_docs',{opts},store_body:=true)", [str(tmp_path/'bad')])
+
+
+def test_bounded_ties(db, tmp_path):
+    con, _, _ = db
+    run = con.execute
+    run("create table tied as select 100-i id, 'equal' body from range(101) t(i)")
+    run("select * from tantivy_create_index('ties','tied',id_column:='id',path:=?)", [str(tmp_path/'ties')])
+    run("create table tie_delta as select -i id, 'equal' body from range(1,11) t(i)")
+    run("select * from tantivy_upsert_index('ties','tie_delta',id_column:='id')")
+    run("create table tie_drop as select -9 id")
+    run("select * from tantivy_remove_index('ties','tie_drop',id_column:='id')")
+    expected = [i for i in range(-10,101) if i != -9]
+    for k in [1, 7, 110, 100000]:
+        rows = run("select doc_id from tantivy_search_index('ties','equal',top_k:=?)", [k]).fetchall()
+        assert [i for i, in rows] == expected[:k]
