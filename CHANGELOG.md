@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.0
+
+- Add NFC-normalized literal search and stable ranked IDs.
+- Recognize deletion bitmaps when cleaning up an index directory.
+
 ## v0.6.0
 
 - Add optional character n-grams to named indexes. Set `ngram_min` and `ngram_max` together at build time. Both default to zero. Existing v0.4.3 indexes retain word search without rebuilding.

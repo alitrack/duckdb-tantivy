@@ -7,7 +7,8 @@ Extension API (ABI v1.2.0) through
 [quack-rs](https://github.com/tomtom215/quack-rs). No VGI, no Arrow IPC, no
 JSON shims: table functions bind to real tables and stream real columns.
 
-**Current release v0.6.0** adds optional character n-grams, Chinese phrase
+**v0.7.0** adds NFC literal matching and stable ranked IDs.
+The preceding v0.6.0 introduced optional character n-grams, Chinese phrase
 ranking and database-local index registries. See the [changelog](CHANGELOG.md).
 DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 `duckdb -unsigned`).
