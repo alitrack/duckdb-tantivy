@@ -7,8 +7,8 @@ Extension API (ABI v1.2.0) through
 [quack-rs](https://github.com/tomtom215/quack-rs). No VGI, no Arrow IPC, no
 JSON shims: table functions bind to real tables and stream real columns.
 
-**Unreleased breaking change.** This checkout uses `tantivy_stem` so that DuckDB's
-`fts` extension can own `stem` in either load order. Version v0.7.0 still uses
+**v0.8.0 — breaking SQL change.** This release uses `tantivy_stem` so that DuckDB's
+`fts` extension can own `stem` in either load order. Versions up to v0.7.0 use
 `stem`. Before upgrading, identify calls in queries, macros and stored views.
 Migrate Tantivy calls to `tantivy_stem` when deploying the new binary and rebuild
 those views. Leave FTS calls unchanged. With both extensions loaded, unqualified
@@ -40,9 +40,12 @@ To roll back, restore the previous binary and SQL together and isolate FTS.
 Run `bash tests/fts_coexist.sh /path/to/tantivy.duckdb_extension /path/to/fts.duckdb_extension`
 with trusted local binaries to check both orders.
 
-**v0.7.0** adds NFC literal matching and stable ranked IDs.
-The preceding v0.6.0 introduced optional character n-grams, Chinese phrase
-ranking and database-local index registries. See the [changelog](CHANGELOG.md).
+**v0.8.0** adds persisted per-index Chinese business terms (`user_terms`),
+`tantivy_index_tokens` for analyzer inspection, and the `stem` → `tantivy_stem`
+rename for coexistence with DuckDB's `fts` extension.
+The preceding v0.7.0 added NFC literal matching and stable ranked IDs.
+v0.6.0 introduced optional character n-grams, Chinese phrase ranking and
+database-local index registries. See the [changelog](CHANGELOG.md).
 DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 `duckdb -unsigned`).
 

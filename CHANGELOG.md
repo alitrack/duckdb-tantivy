@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.0
 
 - Support Han terms containing ASCII letters or digits, add `tantivy_index_tokens` and a DuckDB term-table import script.
 
