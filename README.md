@@ -7,7 +7,12 @@ Extension API (ABI v1.2.0) through
 [quack-rs](https://github.com/tomtom215/quack-rs). No VGI, no Arrow IPC, no
 JSON shims: table functions bind to real tables and stream real columns.
 
-**Current release: v0.4.0** — wasm support; persistent named indexes (v0.3.0)
+**Current release: v0.4.3** — the writer no longer caps the indexing pool at one
+thread (v0.4.3); v0.4.2 was a CI fix for per-target wasm asset uploads; v0.4.1
+added whitespace-free CJK query segmentation, V3 multi-field indexes with
+per-query field boosts, snippets, RRF hybrid search, and incremental
+upsert/remove for persistent indexes; v0.4.0 added wasm support; persistent
+named indexes (v0.3.0)
 (`tantivy_create_index` / `tantivy_search_index` / `tantivy_save_index` /
 `tantivy_load_index` / `tantivy_list`) on top of the v0.2 BM25 surface.
 DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
