@@ -31,6 +31,8 @@
 
 #[path = "retrieval.rs"]
 mod retrieval;
+#[path = "terms.rs"]
+mod terms;
 pub use retrieval::literal;
 
 use std::fmt;
@@ -337,12 +339,14 @@ fn shared_jieba() -> Arc<Jieba> {
 /// dictionary itself is loaded once per process (see [`JIEBA`]).
 struct JiebaTokenizer {
     jieba: Arc<Jieba>,
+    terms: Option<aho_corasick::AhoCorasick>,
 }
 
 impl Clone for JiebaTokenizer {
     fn clone(&self) -> Self {
         JiebaTokenizer {
             jieba: Arc::clone(&self.jieba),
+            terms: self.terms.clone(),
         }
     }
 }
@@ -351,6 +355,7 @@ impl JiebaTokenizer {
     fn new() -> Self {
         JiebaTokenizer {
             jieba: shared_jieba(),
+            terms: None,
         }
     }
 }
@@ -370,9 +375,10 @@ impl Tokenizer for JiebaTokenizer {
         // whitespace/punctuation fragments jieba emits between words. `cut`
         // returns slices of `text`, so the kept items stay borrows of the
         // input — pointer difference in `advance` below is a real offset.
-        let words: Vec<&'a str> = self
-            .jieba
-            .cut(text, true)
+        let words: Vec<&'a str> = match &self.terms {
+            Some(m) => terms::cut(&self.jieba, m, text),
+            None => self.jieba.cut(text, true),
+        }
             .into_iter()
             .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
             .collect();
@@ -422,7 +428,11 @@ impl<'a> TokenStream for JiebaTokenStream<'a> {
 /// lowercase (harmless for Han characters, lowercases the Latin/digit parts of
 /// mixed text). No stemmer — Chinese has no word stems.
 fn chinese_analyzer() -> TextAnalyzer {
-    TextAnalyzer::builder(JiebaTokenizer::new())
+    chinese_pipeline(JiebaTokenizer::new())
+}
+
+fn chinese_pipeline(tokenizer: JiebaTokenizer) -> TextAnalyzer {
+    TextAnalyzer::builder(tokenizer)
         .filter(RemoveLongFilter::limit(40))
         .filter(LowerCaser)
         .build()
@@ -768,13 +778,17 @@ fn is_cjk(c: char) -> bool {
 /// Input is expected to be already sanitized (see [`sanitize_query`]): the `(`
 /// and `)` inserted here are deliberate query syntax and must not be escaped.
 pub fn segment_chinese_query(q: &str) -> String {
+    segment_with(q, chinese_analyzer())
+}
+
+fn segment_with(q: &str, analyzer: TextAnalyzer) -> String {
     let mut out: Vec<String> = Vec::new();
     for word in q.split_whitespace() {
         if !word.chars().any(is_cjk) {
             out.push(word.to_string());
             continue;
         }
-        let pieces = run_analyzer(chinese_analyzer(), word);
+        let pieces = run_analyzer(analyzer.clone(), word);
         let pieces: Vec<String> = pieces
             .into_iter()
             .filter(|p| !p.trim().is_empty())
@@ -798,6 +812,24 @@ fn prepare_query(query: &str, lang: &Lang) -> String {
     }
 }
 
+fn body_analyzer(idx: &PersistentIndex) -> Result<TextAnalyzer> {
+    idx.searcher_handle.index().tokenizer_for_field(idx.body_field)
+        .map_err(|e| SearchError::Internal(e.to_string()))
+}
+
+pub fn index_tokens(idx: &PersistentIndex, text: &str) -> Result<Vec<String>> {
+    check_text_len(text)?;
+    Ok(run_analyzer(body_analyzer(idx)?, text))
+}
+
+fn index_query(idx: &PersistentIndex, query: &str) -> Result<String> {
+    let q = sanitize_query(&nfc(query));
+    match resolve_language(&idx.language)? {
+        Lang::Chinese => Ok(segment_with(&q, body_analyzer(idx)?)),
+        Lang::Snowball(_) => Ok(q),
+    }
+}
+
 /// The CJK pieces of a query, in order of occurrence: NFC-normalize, run the
 /// jieba analyzer (the SAME chain the index uses), drop empty/whitespace-only
 /// tokens, then keep only CJK pieces — Latin words and the whitespace tokens
@@ -808,9 +840,14 @@ fn prepare_query(query: &str, lang: &Lang) -> String {
 /// retained, any whitespace inside the query is collapsed away (e.g.
 /// `"机器学习 模型"` → `[机器, 学习, 模型]`, the space gone) and mixed Latin
 /// drops out (`"kafka 消费者组"` → `[消费者, 组]`).
+#[cfg(test)]
 pub fn phrase_pieces(query: &str) -> Vec<String> {
+    phrase_with(query, chinese_analyzer())
+}
+
+fn phrase_with(query: &str, analyzer: TextAnalyzer) -> Vec<String> {
     let q = nfc(query);
-    run_analyzer(chinese_analyzer(), &q)
+    run_analyzer(analyzer, &q)
         .into_iter()
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
@@ -1205,18 +1242,13 @@ fn prepare_index_dir(dir: &Path, name: &str) -> std::io::Result<()> {
             continue;
         }
         let (id, ext) = file.split_once('.').ok_or_else(refuse)?;
-        // Delete-bitmap files are `{segment_id}.{gen}.del`: split_once on the
-        // FIRST dot hands the whole remainder ("{gen}.del") to `ext`, which
-        // the whitelist never matched — so an upserted index directory (which
-        // always holds tombstones) was misjudged as unrelated and `create`
-        // refused to clear it. Collapse the `.del` family onto a single
-        // "del" entry; the 32-hex segment-id check still applies. `gen` is
-        // numeric in real tantivy output, but we deliberately accept any
-        // suffix here — the id check plus the sidecar checks below carry the
-        // guard's actual safety weight.
-        let ext = ext.strip_suffix(".del").map(|_| "del").unwrap_or(ext);
+        // Tantivy formats delete bitmaps as <segment>.<u64 opstamp>.del.
+        // Reject lookalikes before clearing any files in this directory.
+        let bitmap = ext.strip_suffix(".del").is_some_and(|stamp| {
+            stamp.parse::<u64>().is_ok_and(|n| n.to_string() == stamp)
+        });
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
-            || !matches!(ext, "store" | "idx" | "pos" | "fast" | "fieldnorm" | "term" | "del")
+            || !(bitmap || matches!(ext, "store" | "idx" | "pos" | "fast" | "fieldnorm" | "term"))
         {
             return Err(refuse());
         }
@@ -1261,13 +1293,13 @@ pub fn create_persistent_multifield(
     budget: WriterBudget,
     ngram: Option<(usize, usize)>,
 ) -> Result<PersistentIndex> {
-    create_with_storage(name, dir, lang, docs, extra_fields, budget, ngram, false)
+    create_with_storage(name, dir, lang, docs, extra_fields, budget, ngram, false, "")
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn create_with_storage(
     name: &str, dir: &Path, lang: &str, docs: &[Document], extra_fields: &[String],
-    budget: WriterBudget, ngram: Option<(usize, usize)>, store_body: bool,
+    budget: WriterBudget, ngram: Option<(usize, usize)>, store_body: bool, user_terms: &str,
 ) -> Result<PersistentIndex> {
     if store_body && matches!(ngram, None | Some((0, 0))) {
         return Err(SearchError::BadQuery("store_body requires ngrams".into()));
@@ -1313,6 +1345,7 @@ pub fn create_with_storage(
         )));
     }
 
+    let (key, analyzer) = terms::compile(user_terms, &l)?;
     prepare_index_dir(dir, name).map_err(|e| {
         SearchError::Internal(format!(
             "cannot prepare index directory '{}': {e}",
@@ -1337,7 +1370,7 @@ pub fn create_with_storage(
     );
     let text_opts = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
-            .set_tokenizer(ANALYZER)
+            .set_tokenizer(&key)
             .set_index_option(IndexRecordOption::WithFreqsAndPositions),
     );
     let body_opts = if store_body { text_opts.clone().set_stored() } else { text_opts.clone() };
@@ -1380,7 +1413,7 @@ pub fn create_with_storage(
                 .create_in_ram()
                 .map_err(|e| SearchError::Internal(format!("[wasm-step create-in-ram] {e}")))?
         };
-        index.tokenizers().register(ANALYZER, analyzer_for(&l));
+        index.tokenizers().register(&key, analyzer.clone());
         if let (Some(n), Some((min, max))) = (&ngram_name, ngram) {
             index.tokenizers().register(n.as_str(), ngram_analyzer(min, max));
         }
@@ -1462,7 +1495,7 @@ pub fn create_with_storage(
     })?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-    index.tokenizers().register(ANALYZER, analyzer_for(&l));
+    index.tokenizers().register(&key, analyzer);
     if let (Some(n), Some((min, max))) = (&ngram_name, ngram) {
         index.tokenizers().register(n.as_str(), ngram_analyzer(min, max));
     }
@@ -1598,7 +1631,7 @@ pub fn open_persistent(name: &str, dir: &Path) -> Result<PersistentIndex> {
     // per-process and never persisted) — re-register the build-time analyzer
     // or the QueryParser cannot resolve the body field's tokenizer.
     let l = resolve_language(&language)?;
-    index.tokenizers().register(ANALYZER, analyzer_for(&l));
+    terms::restore(&index, &l)?;
 
     // V3: restore the extra-field handles recorded at create time (V2
     // sidecars simply have no extra_fields key -> empty vec).
@@ -1758,14 +1791,14 @@ pub fn persistent_search_boosted(
         }
     }
     let parsed = parser
-        .parse_query(&prepare_query(query, &resolve_language(&idx.language)?))
+        .parse_query(&index_query(idx, query)?)
         .map_err(|e| SearchError::BadQuery(e.to_string()))?;
 
     // Keep the FULL match set before the cutoff (same contract as bm25_search:
     // TopDocs makes no stability promise for equal scores at the limit).
     let collect_limit = limit.max(1).max(idx.num_docs);
     let pieces = if matches!(resolve_language(&idx.language), Ok(Lang::Chinese)) {
-        phrase_pieces(query)
+        phrase_with(query, body_analyzer(idx)?)
     } else {
         Vec::new()
     };
@@ -1969,7 +2002,7 @@ pub fn update_persistent_multifield(
     // Reopened index carries an empty tokenizer manager (managers are
     // per-process) — re-register, mirroring `open_persistent`.
     let l = resolve_language(&idx.language)?;
-    index.tokenizers().register(ANALYZER, analyzer_for(&l));
+    terms::restore(&index, &l)?;
     if idx.ngram_field.is_some() {
         let (min, max) = (idx.ngram_min, idx.ngram_max);
         index
@@ -2091,7 +2124,7 @@ pub fn snippet(idx: &PersistentIndex, query: &str, text: &str) -> Result<String>
         return Ok(String::new());
     } else {
         parser
-            .parse_query(&prepare_query(query, &resolve_language(&idx.language)?))
+            .parse_query(&index_query(idx, query)?)
             .map_err(|e| SearchError::BadQuery(e.to_string()))?
     };
 
@@ -2379,8 +2412,18 @@ mod tests {
         );
         fs::remove_dir_all(&ok).ok();
 
-        // `gen` must be numeric-ish garbage-safe only via the .del family:
-        // a `.delx` file is still unrelated and must refuse.
+        for suffix in ["backup.del", "del", ".del", "1.2.del", "01.del", "+1.del", "18446744073709551616.del"] {
+            let dir = scratch("unrelated");
+            populate(&dir);
+            let file = dir.join(format!("74a9a087755a463c9fb0e252d9244423.{suffix}"));
+            fs::write(&file, b"keep").unwrap();
+            assert!(prepare_index_dir(&dir, "t").is_err(), "accepted {suffix}");
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+            assert!(dir.join(INDEX_META_FILE).is_file());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // A `.delx` file is unrelated and must refuse.
         let bad_ext = scratch("badext");
         populate(&bad_ext);
         fs::write(bad_ext.join("74a9a087755a463c9fb0e252d9244423.40.delx"), b"").unwrap();

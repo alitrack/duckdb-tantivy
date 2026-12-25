@@ -57,6 +57,7 @@ quack-rs = { version = "=0.18.0", features = ["duckdb-1-5-4"] }
 # CI and the Makefile build with `--locked` so this ABI layer can never float
 # to an unvalidated 1.x patch release.
 libduckdb-sys = { version = "1.10504", features = ["loadable-extension"] }
+aho-corasick = "1.1.5"
 
 # wasm32: tantivy's default `mmap` feature pulls memmap2, which has no
 # wasm32-unknown-unknown story; disabling it switches tantivy to RamDirectory.

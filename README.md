@@ -7,6 +7,39 @@ Extension API (ABI v1.2.0) through
 [quack-rs](https://github.com/tomtom215/quack-rs). No VGI, no Arrow IPC, no
 JSON shims: table functions bind to real tables and stream real columns.
 
+**Unreleased breaking change.** This checkout uses `tantivy_stem` so that DuckDB's
+`fts` extension can own `stem` in either load order. Version v0.7.0 still uses
+`stem`. Before upgrading, identify calls in queries, macros and stored views.
+Migrate Tantivy calls to `tantivy_stem` when deploying the new binary and rebuild
+those views. Leave FTS calls unchanged. With both extensions loaded, unqualified
+`stem` invokes FTS and can change results, especially for Chinese.
+
+From the repository root, scan a database before upgrading (DuckDB 2.0.1).
+
+```sh
+duckdb -no-agent -readonly -bail app.duckdb < scripts/audit_stem.sql
+```
+
+This read-only text search lists candidate views, scalar macros and table macros.
+Check each definition manually. SQL literals and FTS-generated macros can match.
+Keep FTS calls intact. Check application SQL and indirect callers separately.
+For example, if a view calls a macro that calls `stem(x, 'zh')`, only the macro
+may appear. FTS rejects `zh` in DuckDB 2.0.1. Update that macro to call
+`tantivy_stem(x, 'zh')` and test the view in a fresh connection. An empty list
+does not guarantee migration is complete.
+
+For a legacy session using *only* this build of Tantivy, after loading it and
+checking that `stem` is unused, you can temporarily restore the old spelling.
+Do not use this macro in a connection that loads FTS.
+
+```sql
+CREATE TEMP MACRO stem(w, lang) AS tantivy_stem(w, lang);
+```
+
+To roll back, restore the previous binary and SQL together and isolate FTS.
+Run `bash tests/fts_coexist.sh /path/to/tantivy.duckdb_extension /path/to/fts.duckdb_extension`
+with trusted local binaries to check both orders.
+
 **v0.7.0** adds NFC literal matching and stable ranked IDs.
 The preceding v0.6.0 introduced optional character n-grams, Chinese phrase
 ranking and database-local index registries. See the [changelog](CHANGELOG.md).
@@ -18,7 +51,7 @@ DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 | Function | Description |
 |---|---|
 | `bm25_search(table, query, [id_column := ''], [text_column := 'body'], [language := 'english'], [top_k := 100])` | BM25 search over a table → `doc_id BIGINT, score DOUBLE` |
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [store_body := false], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the current database → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0). `writer_*` size the indexing pool (0 = auto: one thread per core, capped at 8, 15 MB each) |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [store_body := false], [user_terms := ''], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | Build a **persistent** on-disk (mmap-backed) index `name` from a table and register it in the current database → `name, path, docs, language`. V3: `extra_fields := 'title, abstract'` indexes extra text columns as their own fields (v0.4.0). `writer_*` size the indexing pool (0 = auto: one thread per core, capped at 8, 15 MB each) |
 | `SET tantivy_default_language = 'chinese'` / `SET tantivy_default_top_k = 50` | Session-scope SQL knobs: defaults for the `language` / `top_k` parameters when omitted (explicit args win; `RESET` restores) |
 | `tantivy_search_index(name, query, [top_k := 10], [mode := 'default'])` | BM25 search against a registered persistent index → `doc_id BIGINT, score DOUBLE`. Chinese phrase and optional n-gram matches can change ranking and scores. |
 | `tantivy_rrf_hybrid(fts_name, fts_query, vec_dir, vec_query_json, [rrf_k := 60], [top_k := 10], [vec_fetch := 50])` | **Hybrid search**: Reciprocal Rank Fusion of BM25 with a turbovec IVF index (`vec_dir` = `turboquant_build_ivf` output dir; loads its `index.tv` via the same crates.io turbovec crate duckdb_turbovec uses — no format glue). Both sides index the SAME ids. → `doc_id, rrf_score, fts_rank, vec_rank, fts_score, vec_score` (full explainability). Dual-hit docs outrank one-sided champions. **Benchmark** (90,050 docs, 64-dim, 10 topics x 5 planted): recall@10 — FTS-only 0.50, vec-only 1.00, **hybrid 1.00**; on paraphrase queries where FTS scores zero (0/10 topics), the vector side rescues 10/10 — the hybrid value proposition, ~7 ms/query amortized. |
@@ -29,7 +62,7 @@ DuckDB C Extension API v1.2.0; artifacts are **unsigned** (load with
 | `tantivy_terms(table, [text_column := 'body'])` | Raw-term (unstemmed, lowercased) dictionary of the table → `term VARCHAR, df BIGINT`. Document-frequency per term; the correction-space dictionary for typo-tolerance macro layers. |
 | `supported_languages()` | The 18 Snowball languages tantivy can stem, plus `chinese (jieba)` |
 | `tokenize(text)` / `tokenize(text, language)` | Tokenize (+ stem if language given) → `VARCHAR[]`. `language := 'chinese'` (alias `zh`) uses jieba word segmentation instead of Snowball |
-| `stem(word, language)` | Snowball-stem a single word (`chinese`/`zh`: no stemmer, returns the original word unchanged — 中文无词干，恒等返回原词，不拆分、不插入空格) |
+| `tantivy_stem(word, language)` | Snowball-stem a single word (`chinese`/`zh`: no stemmer, returns the original word unchanged — 中文无词干，恒等返回原词，不拆分、不插入空格) |
 | `bm25_score(doc, query)` / `bm25_score(doc, query, language)` | BM25 score of one doc against a query |
 | `tantivy_version()` | Version string of the embedded tantivy |
 | `tantivy_snippet(name, query, text)` | Highlighted ~150-char fragment of `text` for `query`, using the persistent index `name`'s corpus statistics and its own tokenizer (Snowball/jieba). Markers `[HIGHLIGHT]`/`[/HIGHLIGHT]`; no-match → leading fragment unhighlighted; unknown index / bad query / over-length → NULL (COALESCE if needed). `SELECT tantivy_snippet('idx','quantum computing', body) FROM docs JOIN tantivy_search_index('idx','quantum computing') USING (doc_id)` is the RAG pattern. |
@@ -53,7 +86,7 @@ SELECT * FROM bm25_search('docs', 'cat');
 SELECT * FROM bm25_search('docs', 'cat', top_k := 1);
 SELECT tokenize('Running quickly');          -- [running, quickly]  (no stem)
 SELECT tokenize('Running quickly','english');-- [run, quick]
-SELECT stem('cats','english');               -- cat
+SELECT tantivy_stem('cats','english');               -- cat
 SELECT bm25_score('the cat sat','cat');      -- 0.28...
 ```
 
@@ -154,6 +187,34 @@ indexing and storage costs. Both bounds default to zero (disabled). To enable
 them, set `1 <= ngram_min <= ngram_max <= 5` when building the index.
 Existing v0.4.3 indexes load without n-grams. Rebuild to add the field.
 
+### Per-index Chinese terms (unreleased)
+
+```sql
+CREATE TABLE notes AS SELECT * FROM (VALUES
+    (1, '非小细胞肺癌患者'), (2, '小细胞肺癌患者'), (3, '肺癌筛查')
+) AS t(id, body);
+SELECT * FROM tantivy_create_index('clinical', 'notes', id_column := 'id',
+    language := 'chinese', user_terms := '非小细胞肺癌,小细胞肺癌');
+SELECT * FROM tantivy_search_index('clinical', '非小细胞肺癌'); -- id 1 only
+```
+
+Terms become single BM25 tokens in the body and extra fields. Matching proceeds left to right, taking the longest term at each start. Jieba segments the gaps. A search for `肺癌` can therefore miss a longer term. For substring search, enable n-grams and stored text at creation and use `mode := 'exact'`. With n-grams enabled, default ranking can also include partial matches.
+
+Supply up to 1,024 distinct comma-separated terms (32,768 UTF-8 bytes total). After trimming and NFC normalization, each must contain 2–13 characters, including at least one Han character (U+3400–4DBF or U+4E00–9FFF). ASCII letters and digits are also accepted. ASCII case is ignored. At an ASCII end of a term, an adjacent ASCII letter, digit or underscore blocks the match. For example, `HER2阳性` matches `her2阳性患者` but does not form a single term in `XHER2阳性`. Mixed lists use the v2 tokenizer key. Han-only lists retain v1. Empty string, NULL or omission keeps the default analyzer. The canonical list is visible in the index schema and follows the index on reload and update. Rebuild to change it. Keep a separate old index for rollback to an earlier extension. `tokenize` and temporary `bm25_search` continue to use their original analyzers.
+
+To import a vocabulary from a table, run the following in the DuckDB CLI from the repository root. In another client, execute the contents of `scripts/import_terms.sql` on the same connection in place of `.read`. Stop on errors. The script resets the previous variable, checks table shape and size, and leaves character and duplicate validation to index creation.
+
+```sql
+CREATE TABLE business_terms(term VARCHAR);
+INSERT INTO business_terms VALUES ('HER2阳性'), ('非小细胞肺癌');
+.read scripts/import_terms.sql
+SELECT * FROM tantivy_create_index('med', 'notes', id_column := 'id',
+    language := 'zh', user_terms := getvariable('tv_terms'));
+SELECT * FROM tantivy_index_tokens('med', 'HER2阳性患者') ORDER BY ordinal;
+```
+
+`tantivy_index_tokens(name, text)` returns a one-based `ordinal` and a `token` for each term produced by the registered body analyzer. It accepts one input string up to 16 MiB. Empty input produces no rows. Unknown indexes, NULL and embedded NUL raise errors. It shows token boundaries and case normalization before query expansion or ranking. Changing the source table has no effect until you import again and rebuild.
+
 ### Literal search (native persistent indexes)
 
 ```sql
@@ -189,7 +250,7 @@ Use unique, stable document IDs. Revisit any fixed score thresholds on upgrade.
 
 | Function | Returns |
 |---|---|
-| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [store_body := false], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
+| `tantivy_create_index(name, table, [id_column := ''], [text_column := 'body'], [language := 'english'], [path := ''], [ngram_min := 0], [ngram_max := 0], [store_body := false], [user_terms := ''], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_upsert_index(name, delta_table, [id_column := ''], [text_column := 'body'], [extra_fields := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_remove_index(name, ids_table, [id_column := ''], [writer_heap_mb := 0], [writer_threads := 0])` | `name, path, docs, language` |
 | `tantivy_search_index(name, query, [top_k := 10], [boosts := ''])` with `boosts := 'title:2.0'` | per-query field boosts (V3) |
@@ -352,7 +413,7 @@ bash scripts/run_persistent_e2e.sh
 
 - **wasm builds: persistent named indexes are native-only.** The extension
   compiles for wasm32 (tantivy runs on its in-RAM directory), so `bm25_search`,
-  `tantivy_terms`, the `tokenize`/`stem`/`bm25_score` scalars, and `tantivy_stats`
+  `tantivy_terms`, the `tokenize`/`tantivy_stem`/`bm25_score` scalars, and `tantivy_stats`
   work in DuckDB-WASM — but `tantivy_create_index` with a `path`, and
   `tantivy_load_index`, return a clear error there (no filesystem, no mmap).
   wasm callers get an in-RAM ephemeral index instead.
