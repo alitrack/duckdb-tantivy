@@ -587,6 +587,7 @@ dependencies = [
 name = "duckdb-tantivy"
 version = "0.7.0"
 dependencies = [
+ "aho-corasick",
  "duckdb",
  "getrandom 0.4.3",
  "jieba-rs",

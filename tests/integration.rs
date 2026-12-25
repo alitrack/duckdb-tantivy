@@ -133,11 +133,11 @@ fn tokenize_null_input_is_null() {
 fn stem_english() {
     let d = db();
     assert_eq!(
-        d.query_one::<String>("SELECT stem('running','english')").unwrap(),
+        d.query_one::<String>("SELECT tantivy_stem('running','english')").unwrap(),
         "run"
     );
     assert_eq!(
-        d.query_one::<String>("SELECT stem('cats','english')").unwrap(),
+        d.query_one::<String>("SELECT tantivy_stem('cats','english')").unwrap(),
         "cat"
     );
 }
@@ -1242,4 +1242,13 @@ fn persistent_upsert_missing_name_is_error() {
         .expect_err("must fail on unknown index name");
     let msg = err.to_string().to_lowercase();
     assert!(msg.contains("no persistent index"), "clear missing-index error: {msg}");
+}
+
+#[test]
+fn tantivy_stem_zh() {
+    let d = db();
+    assert_eq!(
+        d.query_one::<String>("SELECT tantivy_stem('苹果手机','zh')").unwrap(),
+        "苹果手机"
+    );
 }

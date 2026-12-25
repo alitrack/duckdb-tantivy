@@ -27,6 +27,7 @@ use quack_rs::types::{LogicalType, TypeId};
 use quack_rs::vector::{ListBuilder, VectorReader, VectorWriter};
 
 mod search;
+mod index_tokens;
 #[cfg(target_arch = "wasm32")]
 mod getrandom_custom;
 
@@ -579,6 +580,7 @@ struct CreateBind {
     /// Optional character n-gram field range (`None` = disabled).
     ngram: Option<(usize, usize)>,
     store_body: bool,
+    user_terms: String,
     /// Indexing pool sizing for the bulk write (see `search::WriterBudget`).
     budget: search::WriterBudget,
 }
@@ -718,6 +720,20 @@ quack_rs::table_bind_callback!(create_bind, |info| {
             }
         };
 
+        // duckdb_get_varchar returns a C string. Check its quoted SQL rendering
+        // as well so an embedded NUL cannot silently truncate a dictionary.
+        let value = bind_info.get_named_parameter_value("user_terms");
+        let user_terms = if value.is_null() || value.is_sql_null() {
+            String::new()
+        } else {
+            match value.as_str() {
+                Ok(s) if s.len() <= 32768 && value.display_string() == Some(format!("'{s}'")) => s,
+                _ => {
+                    bind_info.set_error("user_terms: invalid text or more than 32768 UTF-8 bytes");
+                    return;
+                }
+            }
+        };
         // Optional character n-gram field: 0/0 = off, else 1 <= min <= max <= 5.
         let ngram_min = bind_info
             .get_named_parameter_value("ngram_min")
@@ -757,6 +773,7 @@ quack_rs::table_bind_callback!(create_bind, |info| {
                 path,
                 extra_fields,
                 ngram,
+                user_terms,
                 store_body: bind_info.get_named_parameter_value("store_body").as_bool().unwrap_or(false),
                 budget,
             },
@@ -1040,6 +1057,7 @@ quack_rs::table_init_callback!(create_init, |info| {
             bind.budget,
             bind.ngram,
             bind.store_body,
+            &bind.user_terms,
         ) {
             Ok(i) => i,
             Err(e) => {
@@ -2943,7 +2961,7 @@ quack_rs::scalar_callback!(tokenize_lang_fn, |info, input, output| {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Scalar: stem(VARCHAR, VARCHAR) → VARCHAR
+// Scalar: tantivy_stem(VARCHAR, VARCHAR) → VARCHAR
 // ─────────────────────────────────────────────────────────────────────────────
 
 quack_rs::scalar_callback!(stem_fn, |info, input, output| {
@@ -2964,7 +2982,7 @@ quack_rs::scalar_callback!(stem_fn, |info, input, output| {
             match search::stem(word, lang) {
                 Ok(s) => writer.write_varchar(row, &s),
                 Err(e) => {
-                    fn_info.set_error(&format!("stem: {e}"));
+                    fn_info.set_error(&format!("tantivy_stem: {e}"));
                     return;
                 }
             }
@@ -3150,6 +3168,16 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
             .register(con.as_raw_connection())?;
     }
 
+    con.register_table(
+        TableFunctionBuilder::new("tantivy_index_tokens")
+            .extra_info(share_db(&db), drop_db)
+            .param(TypeId::Varchar)
+            .param(TypeId::Varchar)
+            .bind(index_tokens::bind)
+            .init(index_tokens::init)
+            .scan(index_tokens::scan),
+    )?;
+
     // bm25_search(table, query, id_column := '', text_column := 'body',
     //             language := 'english', top_k := 100)
     // table and query are the only required (positional) parameters; the rest
@@ -3193,6 +3221,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
             .named_param("ngram_min", TypeId::BigInt)
             .named_param("ngram_max", TypeId::BigInt)
             .named_param("store_body", TypeId::Boolean)
+            .named_param("user_terms", TypeId::Varchar)
             .bind(create_bind)
             .init(create_init)
             .scan(create_scan),
@@ -3362,7 +3391,7 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     )?;
 
     con.register_scalar(
-        ScalarFunctionBuilder::new("stem")
+        ScalarFunctionBuilder::new("tantivy_stem")
             .param(TypeId::Varchar)
             .param(TypeId::Varchar)
             .returns(TypeId::Varchar)

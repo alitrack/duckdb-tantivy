@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Support Han terms containing ASCII letters or digits, add `tantivy_index_tokens` and a DuckDB term-table import script.
+
+- Add optional `user_terms` for Chinese persistent indexes. The schema retains the terms for queries, snippets and incremental updates.
+
+- Breaking SQL change. Rename `stem(word, language)` to `tantivy_stem(word, language)` so the official FTS extension can load in either order. Migrate Tantivy calls before using both extensions. The [migration guide](README.md) includes a session-only fallback for installations without FTS. The rename alone requires no index rebuild.
+
 ## v0.7.0
 
 - Add NFC-normalized literal search and stable ranked IDs.
